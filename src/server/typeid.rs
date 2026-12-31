@@ -218,3 +218,4 @@ define_typeid!(ProjectSecretId, "psec");
 define_typeid!(ProjectAppSecretId, "asec");
 define_typeid!(ProjectAppHostId, "ahost");
 define_typeid!(SecretAuditId, "saud");
+define_typeid!(ProjectAppBackupId, "abak");

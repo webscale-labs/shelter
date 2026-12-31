@@ -61,7 +61,7 @@ Here is how the finished app compares to the End of Semester MVP and tech stack 
 - Code, changes, issues, and releases: browse files, symbols, diffs, and conflict regions; search and filter issues and proposals from the `⌘K` / `Ctrl+K` palette; publish immutable releases with deterministic `.tar.gz` source archives and pinned Nix package downloads.
 - Nix flakes, sandboxed CI, and binary cache: inspect `flake.nix` and `flake.lock`, run sandboxed Nix CI checks inside [Playpen](https://github.com/webscale-labs/playpen) VMs on proposals and trunk pushes, and serve a signed per-project Nix binary cache populated by passing trunk builds.
 - Hosted static sites: publish the package `site` of a flake from trunk, with previews of proposals, custom domains, and sites that only readers of the project can open. It works behind [any reverse proxy](docs/operations.md#hosted-sites).
-- Apps, off by default: a server program of a flake, for trunk and for each proposal, in a microVM that starts with its first visitor and stops when nobody uses it ([docs](docs/operations.md#apps)).
+- Apps, off by default: a server program of a flake, for trunk and for each proposal, in a microVM that starts with its first visitor and stops when nobody uses it ([docs](docs/operations.md#apps)). An app can store data, which Shelter backs up, tests and restores ([docs](docs/operations.md#stored-data)).
 - Access control and signing: invite-only GitHub OAuth2 sign-in, device-flow API tokens for CLI and Git access, SSH commit signature verification, and configurable trunk protection rules.
 - Read-only Git Smart HTTP (protocol v1 and v2, including `--depth` shallow clones) so plain `git` clients can clone and fetch any project.
 
@@ -216,6 +216,7 @@ For private caches, authenticate with a Shelter API token through Nix's `netrc-f
 | `--sites-listen`, `--preview-domain`, `--site-domain` | `SHELTER_SITES_LISTEN`, `SHELTER_PREVIEW_DOMAIN`, `SHELTER_SITE_DOMAIN` | *(unset)* | Listen address and domains of [hosted static sites](docs/operations.md#hosted-sites): all three, or none |
 | `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | *(unset)* | Memory in MiB for [apps](docs/operations.md#apps), at least 768; each one that runs takes 768. Without it, the server runs none |
 | `--apps-network` | `SHELTER_APPS_NETWORK` | `false` | Lets apps reach the hosts that their projects allow, [from the address of this server](docs/operations.md#the-network-of-apps) |
+| `--apps-data-mib` | `SHELTER_APPS_DATA_MIB` | *(unset)* | Disk space in MiB for the [stored data](docs/operations.md#stored-data) of apps, at least 2048; each app in production takes 1024 of three quarters of it. Without it, apps store nothing |
 | `--s3-bucket`, `--s3-endpoint`, `--s3-region` | `SHELTER_S3_BUCKET`, `SHELTER_S3_ENDPOINT`, `SHELTER_S3_REGION` | *(unset)*, *(unset)*, `us-east-1` | Store pack files and clone snapshots in S3 (uses `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`) |
 | `--ci-vmm`, `--ci-image` | `SHELTER_CI_VMM`, `SHELTER_CI_IMAGE` | *(unset)* | Paths to the Playpen VMM binary and CI guest image |
 | `--ci-cpus`, `--ci-memory-mib` | `SHELTER_CI_CPUS`, `SHELTER_CI_MEMORY_MIB` | `2`, `4096` | Virtual CPUs (1 to 16) and memory in MiB (at least 512) of each CI virtual machine |

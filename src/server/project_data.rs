@@ -35,10 +35,12 @@ pub(crate) enum ProjectFiles {
     RunnerUploads,
     /// The key that signs the project's Nix binary cache.
     CacheKey,
+    /// The disks with the data of its apps ([`app_data`](crate::server::app_data)).
+    AppData,
 }
 
 impl ProjectFiles {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::DebugSnapshots,
         Self::ReproNars,
         Self::EffectState,
@@ -46,6 +48,7 @@ impl ProjectFiles {
         Self::ScipIndices,
         Self::RunnerUploads,
         Self::CacheKey,
+        Self::AppData,
     ];
 
     pub(crate) fn root(self, data_dir: &Path) -> PathBuf {
@@ -57,6 +60,7 @@ impl ProjectFiles {
             Self::ScipIndices => "scip-indices",
             Self::RunnerUploads => "runner-uploads",
             Self::CacheKey => "nix-cache-keys",
+            Self::AppData => "app-data",
         })
     }
 
@@ -91,7 +95,8 @@ pub(crate) fn remove(data_dir: &Path, project: &ProjectId) -> anyhow::Result<()>
 }
 
 /// Deletes the files that no project owns: those of projects deleted while a job still wrote
-/// them, or by a server that stopped or could not delete them.
+/// them, or by a server that stopped or could not delete them. The data of apps has a sweep of its own
+/// ([`app_data::sweep`](crate::server::app_data::sweep)), as people can't make it again.
 pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
     for dir in state.registry.storage().ownerless_jj_dirs().await? {
         tracing::info!(path = %dir.display(), "deleting the jj cache of a deleted project");
@@ -125,10 +130,12 @@ pub(crate) async fn sweep(state: &AppState) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Every entry of the directories of [`ProjectFiles`], by its name.
+/// Every entry of the directories of [`ProjectFiles`] but the data of apps, by its name.
 fn list(data_dir: &Path) -> anyhow::Result<Vec<(String, PathBuf)>> {
     let mut found = Vec::new();
-    for root in roots(data_dir) {
+    let kinds = ProjectFiles::ALL.into_iter();
+    for kind in kinds.filter(|kind| *kind != ProjectFiles::AppData) {
+        let root = kind.root(data_dir);
         let entries = match std::fs::read_dir(&root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -221,7 +228,11 @@ mod tests {
         };
         let (late_jj, kept_jj) = (jj(&projects[0].0), jj(&kept.0));
         sweep(&state).await.unwrap();
-        assert!(late.iter().all(|dir| !dir.exists()), "{late:?}");
+        // The data of apps stays for a while, in case the database is an older one.
+        let data = ProjectFiles::AppData.root(&state.data_dir);
+        for dir in &late {
+            assert_eq!(dir.exists(), dir.starts_with(&data), "{dir:?}");
+        }
         assert!(!late_jj.exists() && kept_jj.exists());
         assert!(kept.1.iter().all(|dir| dir.join("a/b/secret").exists()));
     }

@@ -6,18 +6,28 @@
 //! 1. At the signal, every loop ends after the pass it is in, and nothing claims another CI job. The
 //!    port stays open while effects of this server run, which never run again once they are cut off:
 //!    remote runners lose their jobs when the server doesn't answer for a minute.
-//! 2. Then the port closes, and requests, passes and builds have [`DRAIN`] to finish.
+//! 2. Then the port closes, and requests, passes and builds have [`DRAIN`] to finish. Apps that store data
+//!    ([`Background::writing`]) may use all that is left of the time, as what they lose is gone.
+//!
+//! If effects take too long, the port closes while [`DRAIN`] is left, but at most half of the time, and the effects go on
+//! until the end. The apps that store data end before that, while [`WRITING`] is left: nobody who needs the port waits for
+//! them.
 //!
 //! What still runs then ends with the process: each piece of work must stand that, as it must stand a
-//! crash. A second signal ends the process at once.
+//! crash, and [`Background::on_cut_off`] can say what it was. A second signal ends the process at once.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
+
+use futures::future::BoxFuture;
+use parking_lot::Mutex;
 
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
+use tokio_util::task::task_tracker::TaskTrackerToken;
 
 use crate::AppState;
 
@@ -25,16 +35,33 @@ use crate::AppState;
 /// an answer, the next start needs the rest.
 const DRAIN: Duration = Duration::from_secs(20);
 
+/// How much is left for apps that store data, if effects take too long. Their disk can be slow.
+const WRITING: Duration = Duration::from_secs(90);
+
+/// How long an app has to end once its data is written.
+const LAST_STEPS: Duration = Duration::from_secs(1);
+
+/// How long the last words of [`Background::on_cut_off`] may take.
+const LAST_WORDS: Duration = Duration::from_secs(1);
+
 /// The tasks of the process that are no request, and the signals that end them.
 #[derive(Clone, Default)]
 pub struct Background {
     stopping: CancellationToken,
+    /// Fires after `stopping`, once apps that store data have to end, and no later than `closing`.
+    writing_out: CancellationToken,
     /// Fires after `stopping`, once the port closes.
     closing: CancellationToken,
     tasks: TaskTracker,
     /// The tasks that keep the port open.
     effects: TaskTracker,
+    /// What may use all of the time.
+    writing: TaskTracker,
+    cut_off: Arc<Mutex<Vec<CutOff>>>,
 }
+
+/// Logs what is cut off.
+type CutOff = Box<dyn Fn() -> BoxFuture<'static, ()> + Send>;
 
 impl AppState {
     /// [`Background::every`] with the state for each pass.
@@ -56,6 +83,16 @@ impl Background {
     /// Runs `task`, which claims or runs effects, on a task of its own: the port stays open until it ends.
     pub fn spawn_effects(&self, task: impl Future<Output = ()> + Send + 'static) {
         self.effects.spawn(task);
+    }
+
+    /// The shutdown waits as long as it may until the result is gone.
+    pub fn writing(&self) -> TaskTrackerToken {
+        self.writing.token()
+    }
+
+    /// The shutdown waits until the result is gone, as for a task.
+    pub fn working(&self) -> TaskTrackerToken {
+        self.tasks.token()
     }
 
     /// Runs `pass` now, and then again `period` after each start, or right after a pass that took
@@ -98,9 +135,30 @@ impl Background {
         self.closing.clone().cancelled_owned()
     }
 
+    /// Fires once an app has to end, and none may start any more. One with `data` may need time to write that.
+    pub fn end_of_apps(&self, data: bool) -> CancellationToken {
+        match data {
+            true => self.writing_out.clone(),
+            false => self.closing.clone(),
+        }
+    }
+
     /// Whether the server stops, so that nothing new may start.
     pub fn is_stopping(&self) -> bool {
         self.stopping.is_cancelled()
+    }
+
+    /// Calls `log` if the process ends while something may still run.
+    pub fn on_cut_off<F>(&self, log: impl Fn() -> F + Send + 'static)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        self.cut_off.lock().push(Box::new(move || Box::pin(log())));
+    }
+
+    async fn say_what_is_cut_off(&self) {
+        let logs: Vec<_> = self.cut_off.lock().iter().map(|log| log()).collect();
+        let _ = tokio::time::timeout(LAST_WORDS, futures::future::join_all(logs)).await;
     }
 
     /// Ends the loops, and keeps new work from starting.
@@ -130,9 +188,23 @@ impl Background {
             self.stopping.cancelled().await;
             let deadline = Instant::now() + limit;
             self.effects.close();
-            let _ = tokio::time::timeout_at(deadline, self.effects.wait()).await;
+            self.writing.close();
+            let while_open = |left: Duration| {
+                tokio::time::timeout_at(deadline - left.min(limit / 2), self.effects.wait())
+            };
+            let _ = while_open(WRITING).await;
+            self.writing_out.cancel();
+            let _ = while_open(DRAIN).await;
             self.closing.cancel();
             tokio::time::sleep_until(deadline.min(Instant::now() + DRAIN)).await;
+            if self.writing.is_empty() {
+                return;
+            }
+            let written = tokio::time::timeout_at(deadline, self.writing.wait()).await;
+            if written.is_ok() {
+                // An app ends just after that, and then nothing is late.
+                tokio::time::sleep_until(deadline.min(Instant::now() + LAST_STEPS)).await;
+            }
         };
         let signaled = async {
             signals.next().await;
@@ -143,6 +215,7 @@ impl Background {
             self.stop();
             let signal = signals.next().await;
             tracing::warn!("a second signal ends the server");
+            self.say_what_is_cut_off().await;
             std::process::exit(128 + signal)
         };
         tokio::select! {
@@ -153,6 +226,7 @@ impl Background {
                     tasks = self.tasks.len(),
                     "requests or jobs still ran when the time to stop was over; they end now"
                 );
+                self.say_what_is_cut_off().await;
                 Ok(())
             }
             never = signaled => never,
@@ -185,7 +259,6 @@ impl Signals {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use treat::axum;
@@ -295,7 +368,7 @@ mod tests {
             let (url, server) = server(&background).await;
             let client = async {
                 background.stop();
-                tokio::time::sleep(LIMIT / 2).await;
+                tokio::time::sleep(LIMIT / 4).await;
                 assert!(!background.is_closing());
                 assert!(reqwest::get(&url).await.unwrap().status().is_success());
                 // Without a finish, the limit closes the port.
@@ -309,6 +382,93 @@ mod tests {
             served.unwrap();
             assert!(reqwest::get(&url).await.is_err());
             assert!(started.elapsed() < Duration::from_secs(10));
+        }
+    }
+
+    /// What only begins to end with the port, such as an app that has data to write, isn't left without time.
+    #[tokio::test]
+    async fn an_effect_leaves_time_for_what_ends_after_the_port() {
+        let background = Background::default();
+        background.spawn_effects(std::future::pending());
+        let done = Arc::new(AtomicUsize::new(0));
+        background.spawn({
+            let (background, done) = (background.clone(), done.clone());
+            async move {
+                background.closed().await;
+                tokio::time::sleep(LIMIT / 4).await;
+                done.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let (_, server) = server(&background).await;
+        background.stop();
+        let served = background
+            .serve(server, Signals::new().unwrap(), LIMIT)
+            .await;
+        served.unwrap();
+        assert_eq!(done.load(Ordering::Relaxed), 1);
+    }
+
+    /// Stops `background` with `limit`. Gives how long that took, and whether something was cut off.
+    async fn stopped(background: &Background, limit: Duration) -> (Duration, bool) {
+        let cut_off = Arc::new(AtomicUsize::new(0));
+        let to = cut_off.clone();
+        background.on_cut_off(move || {
+            to.fetch_add(1, Ordering::Relaxed);
+            async {}
+        });
+        let closed = background.closed();
+        let server = async {
+            closed.await;
+            Ok::<_, std::convert::Infallible>(())
+        };
+        background.stop();
+        let started = Instant::now();
+        let served = background.serve(server, Signals::new().unwrap(), limit);
+        served.await.unwrap();
+        (started.elapsed(), cut_off.load(Ordering::Relaxed) > 0)
+    }
+
+    /// An app whose data needs longer than all else ends in time, so nothing is cut off.
+    #[tokio::test(start_paused = true)]
+    async fn what_writes_long_and_ends_is_not_cut_off() {
+        let background = Background::default();
+        let writing = background.writing();
+        let closed = background.closed();
+        background.spawn(async move {
+            closed.await;
+            tokio::time::sleep(DRAIN * 3).await;
+            drop(writing);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        let (took, cut_off) = stopped(&background, DRAIN * 10).await;
+        assert!(!cut_off);
+        assert!(took < DRAIN * 4, "{took:?}");
+    }
+
+    /// An app that stores data ends early, but neither the effect nor who needs the port notices.
+    #[tokio::test(start_paused = true)]
+    async fn an_app_with_data_takes_no_time_from_an_effect() {
+        let limit = WRITING * 4;
+        for has_app in [false, true] {
+            let background = Background::default();
+            if has_app {
+                let writing = background.writing();
+                let ends = background.end_of_apps(true).cancelled_owned();
+                background.spawn(async move {
+                    ends.await;
+                    drop(writing);
+                });
+            }
+            background.spawn_effects(tokio::time::sleep(limit - Duration::from_secs(5)));
+            let started = Instant::now();
+            let closed = background.closed();
+            let port = async {
+                closed.await;
+                started.elapsed()
+            };
+            let ((took, cut_off), open) = tokio::join!(stopped(&background, limit), port);
+            assert!(!cut_off, "after {took:?}");
+            assert_eq!(open, limit - DRAIN);
         }
     }
 

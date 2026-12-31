@@ -16,6 +16,7 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::server::api;
+use crate::server::app_data::Disks;
 use crate::server::auth::{self, AuthConfig, AuthRuntime, GitHubEndpoints, ShelterUsers};
 use crate::server::background::{Background, Signals};
 use crate::server::ci_options::{self, CiOptions};
@@ -117,6 +118,8 @@ enum Command {
     /// Ties the stored files to this database, after `serve` refused to start because they belong to
     /// another one. The next start deletes every file that this database doesn't list.
     AdoptStore,
+    /// Works on the stored data of apps while the server doesn't run.
+    AppData(server::app_backups::AppDataArgs),
     /// Registers, lists, pauses, and revokes remote CI runners (`shelter-runner`).
     Runner(server::ci_runners::RunnerArgs),
 }
@@ -387,6 +390,7 @@ async fn run() -> anyhow::Result<()> {
     };
     // Only the serving process removes unreferenced Assets.
     let storage = cli.storage(cli.command.is_none()).await?;
+    let (database, blobs) = (cli.database(), cli.blobs()?);
     match cli.command {
         None => serve(storage, &cli.data, cli.serve).await,
         Some(Command::Prune(args)) => server::prune::run(storage, args).await,
@@ -398,6 +402,9 @@ async fn run() -> anyhow::Result<()> {
         }
         Some(Command::ClearBuildCache(args)) => {
             ci_options::run_clear_build_cache(storage, &cli.data, args).await
+        }
+        Some(Command::AppData(args)) => {
+            server::app_backups::run(storage, &database, blobs, args).await
         }
         Some(Command::Runner(args)) => server::ci_runners::run_cli(storage, args).await,
         Some(Command::AdoptStore) => unreachable!("handled before the storage opens"),
@@ -490,13 +497,24 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
             }
             let dir = ci_options::state_dir(data_dir);
             let cgroups = args.ci.ci_cgroup.clone();
+            let disks = args.apps.apps_data_mib.map(|budget| {
+                let (db, storage, vault) = (db.clone(), storage.clone(), secrets.clone());
+                Disks::new(db, data_dir.to_owned(), storage, vault, budget)
+            });
             let (storage, db, vault) = (storage.clone(), db.clone(), secrets.clone());
             let host = MicroVms::open(vmm, image, &dir, cgroups, storage, db, vault)?;
             let host = host.with_network(network);
             let system = server::ci_automation::local_system();
             let (places, host) = (places as usize, Arc::new(host));
             let apps = Apps::new(system, places, host, background.clone());
-            Some(apps.with_network(network))
+            let apps = apps.with_network(network);
+            Some(match disks {
+                Some(disks) => {
+                    disks.warn_if_too_large().await;
+                    apps.with_data(disks)
+                }
+                None => apps,
+            })
         }
         _ => None,
     };
@@ -569,6 +587,10 @@ async fn serve(storage: Arc<Storage>, data_dir: &Path, args: ServeArgs) -> anyho
     server::proposals::indexer::reconcile(&state).await?;
     if let Err(error) = server::project_data::sweep(&state).await {
         tracing::warn!("could not look for the files of deleted projects: {error:#}");
+    }
+
+    if let Err(error) = server::app_data::remove_unfinished(&state.data_dir).await {
+        tracing::warn!("could not delete unfinished disks of apps: {error:#}");
     }
 
     // `npm run` builds the artifact and exports its path and fingerprint.
@@ -661,7 +683,10 @@ fn start_loops(state: AppState, project_idle: Duration, vuln_feeds: Option<Feeds
     server::site_previews::spawn_janitor(state.clone());
     if let Some(apps) = &state.apps {
         apps.spawn_checks();
+        apps.log_cut_off(&state.db);
+        apps.spawn_backups();
     }
+    server::app_data::spawn_janitor(state.clone());
     server::settings_deletion::spawn_due_janitor(state.clone());
     server::lock_update::schedule::spawn_scheduler(state.clone());
     server::proposals::pins::spawn_updater(state.clone());

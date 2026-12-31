@@ -72,7 +72,10 @@ impl Project {
 
     /// On a server whose apps have a network, or not.
     pub(super) async fn on(path: &'static str, network: bool) -> Self {
-        let h = Hosted::with_apps(path, apps(), APPS, network).await;
+        Self::of(Hosted::with_apps(path, apps(), APPS, network).await).await
+    }
+
+    pub(super) async fn of(h: Hosted) -> Self {
         h.switch(true).await.unwrap();
         h.sql("UPDATE projects SET site_previews = 1").await;
         let f = &h.r.f;
@@ -465,7 +468,7 @@ async fn a_secret_that_changes_during_a_start_ends_that() {
     .await;
     assert!(started.elapsed() < Duration::from_secs(60));
     assert_eq!(p.h.apps.machines.now(), 0);
-    let why = "The secrets of the app changed while it started. Deploy trunk again.";
+    let why = "The secrets or hosts of the app changed while it started. Try again.";
     let failed = ("failed".to_owned(), why.to_owned());
     assert_eq!(p.h.deployments().await[0], failed);
     assert_eq!(p.production().await.id, app.id);
@@ -1984,6 +1987,8 @@ fn an_app_without_secrets_and_hosts_has_none_in_its_json() {
         health: None,
         secrets: BTreeSet::new(),
         hosts: BTreeSet::new(),
+        data: false,
+        try_network: false,
     };
     let old = json!({ "command": ["bin/app"], "port": 8080, "health": null });
     assert_eq!(json!(app), old);

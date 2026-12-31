@@ -27,7 +27,7 @@ This directory documents Shelter's SeaORM database architecture, entity relation
 
 `cargo nextest run --workspace` runs all Rust tests, and `cargo nextest run -p shelter-server <part of a name>` some of the server's. `nix develop` has nextest. It gives every test a process of its own, so tests share nothing in memory.
 
-- **VMs:** tests with real microVMs skip themselves unless `PLAYPEN_TEST_NIX_IMAGE` (a Playpen Nix image) and `PLAYPEN_VMM` (the `playpen-vmm` program) are set. Those of apps also need `SHELTER_TEST_APP`, the output of `nix build .#test-app`. Those of databases need `SHELTER_TEST_DATABASES`, from `nix build .#test-databases`. In a checkout with a `target`, never build with `path:`, as Nix then copies all of it into its store.
+- **VMs:** tests with real microVMs skip themselves unless `PLAYPEN_TEST_NIX_IMAGE` (a Playpen Nix image) and `PLAYPEN_VMM` (the `playpen-vmm` program) are set. Those of apps also need `SHELTER_TEST_APP`, the output of `nix build .#test-app`. Those of databases need `SHELTER_TEST_DATABASES`, from `nix build .#test-databases`; `SHELTER_TEST_KILLS` says how often one of them kills its databases (5). In a checkout with a `target`, never build with `path:`, as Nix then copies all of it into its store.
 - **Setup:** `server()` in `src/tests/mod.rs` gives an empty server, and `ProjectFixture` in `src/tests/fixture.rs` a project with users, pushes and proposals. Each test has its own database, a copy of one with all tables.
 - **Limits:** a test never waits for a real limit of the server. Set a lower one in `Limits`, or let the time pass with `pass` and `hurried` in `src/tests/mod.rs`.
 - **Time:** a test must hold on a busy machine. Measure parsers with `shelter_testing::thread_time`, not with the clock.

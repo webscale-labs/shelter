@@ -1,22 +1,34 @@
 "use client";
 
+import * as React from "react";
 import { type Reactive, useReactive } from "@treatjs/reactive";
+import type { RollBackData } from "$/app_change";
 import { publishSite } from "$/site_previews";
 import { deploySite, type ProjectSites, projectSites, restartApp, rollBackSite, type SiteDeployment } from "$/sites";
 import { useLoad, useTask } from "@/components/requests";
-import { AppFailure, AppLogButton, AppState } from "@/components/site-app";
+import { AppFailure, AppLogButton, AppState, EndStuckApp } from "@/components/site-app";
 import { ClosingInputs, FailureReason } from "@/components/site-notes";
 import { Time } from "@/components/time";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogContent,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
-import { shortId } from "@/lib/format";
+import { Checkbox } from "@/components/ui/checkbox";
+import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { formatSize, shortId } from "@/lib/format";
 import { changeHref } from "@/lib/project-route";
 
 /** How soon the card asks again what an app does: nothing else tells that it started or stopped. */
 const askAgain = ({ production }: ProjectSites) =>
-  production?.app ? (production.app.state === "starting" ? 2000 : 10_000) : null;
+  production?.app ? (production.app.state === "starting" || production.app.doing !== null ? 2000 : 10_000) : null;
 
 /**
  * The production site of the project at `path`: its address, what is online, and for maintainers the way
@@ -50,7 +62,10 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
         {app && <AppState app={app} />}
         <div className="ms-auto flex flex-wrap items-center gap-2">
           {app?.log && <AppLogButton path={path} />}
-          {app && sites.canMaintain && (
+          {app && app.storesSince !== null && sites.canMaintain && (
+            <EndStuckApp path={path} since={app.storesSince} ended={setData}>Restart</EndStuckApp>
+          )}
+          {app && app.storesSince === null && sites.canMaintain && (
             <Button
               type="button"
               size="sm"
@@ -74,6 +89,11 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
           )}
         </div>
       </div>
+      {app?.data && (
+        <p className={app.data.used >= app.data.size * 0.9 ? "text-caption text-warning" : "text-caption text-muted-foreground"}>
+          Data: {formatSize(app.data.used)} of {formatSize(app.data.size)}
+        </p>
+      )}
       {app && <AppFailure app={app} />}
       {error && (
         <p role="alert" className="text-caption text-destructive">
@@ -95,16 +115,8 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
                 </a>
                 <Time value={deployment.createdAt} className="text-muted-foreground" />
                 {sites.canMaintain && deployment.state === "ready" && !deployment.active && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="ghost"
-                    className="ms-auto"
-                    disabled={busy}
-                    onClick={() => void run(async () => setData(await rollBackSite(path, deployment.id)))}
-                  >
-                    Roll back
-                  </Button>
+                  <RollBack deployment={deployment} busy={busy}
+                    start={(data, untried) => void run(async () => setData(await rollBackSite(path, deployment.id, data, untried)))} />
                 )}
               </div>
               {deployment.state === "waiting" && (
@@ -129,6 +141,51 @@ export function FlakeSiteCard({ path, live }: { path: string; live: Reactive<num
         </ul>
       )}
     </Card>
+  );
+}
+
+/** Puts `deployment` online again. If its app stores data, someone says first which it gets. */
+function RollBack({ deployment, busy, start }: {
+  deployment: SiteDeployment;
+  busy: boolean;
+  start: (data: RollBackData, untried: boolean) => void;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const [data, setData] = React.useState<RollBackData>("keep");
+  const [untried, setUntried] = React.useState(false);
+  const button = <Button type="button" size="sm" variant="ghost" className="ms-auto" disabled={busy} />;
+  if (!deployment.storesData) return React.cloneElement(button, { onClick: () => start("keep", false) }, "Roll back");
+
+  return (
+    <AlertDialog open={open} onOpenChange={(open) => { setOpen(open); setData("keep"); setUntried(false); }}>
+      <AlertDialogTrigger render={button}>Roll back</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader title={`Roll back to ${shortId(deployment.commitId)}?`}>
+          The app stores data. What it has now becomes a backup.
+        </AlertDialogHeader>
+        <RadioGroup aria-label="Data" value={data} className="gap-2" onValueChange={(value) => setData(value as RollBackData)}>
+          <label className="flex cursor-pointer items-start gap-2.5 text-caption">
+            <RadioGroupItem value="keep" className="mt-0.5" />
+            <span>Keep the data of today</span>
+          </label>
+          {deployment.dataBefore !== null && (
+            <label className="flex cursor-pointer items-start gap-2.5 text-caption">
+              <RadioGroupItem value="before" className="mt-0.5" />
+              <span>
+                Take the data of <Time value={deployment.dataBefore} format="dateTime" />, from just before a newer version got it
+              </span>
+            </label>
+          )}
+        </RadioGroup>
+        <label className="flex items-start gap-2.5 text-caption">
+          <Checkbox checked={untried} onCheckedChange={setUntried} className="mt-0.5" />
+          <span>Don’t try it on a copy of the data first. The try can take some minutes.</span>
+        </label>
+        <AlertDialogFooter>
+          <AlertDialogAction onClick={() => { setOpen(false); start(data, untried); }}>Roll back</AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
   );
 }
 

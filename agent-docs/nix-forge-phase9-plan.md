@@ -15,7 +15,7 @@ Date: 2026-12-29. Status: 9A is built. Step 1 of 9B is being built, its other st
 | Private projects | Previews need a Shelter sign-in. Production has a switch "Everyone". |
 | Public projects | Everyone may open their previews, also without an account: the commits are public, and those of outsiders wait for a maintainer. |
 | Commits of outsiders | A commit that no collaborator pushed needs a maintainer's click. It counts for that commit only. |
-| Data and secrets (9B) | Production and previews have secrets and hosts of their own. Previews never get production's, and start without `/data`. |
+| Data and secrets (9B) | Production and previews have secrets and hosts of their own. Previews never get production's, and get an empty `/data` of their own. |
 | Starts of apps (9B) | Cold or half-cold. No snapshots of running apps, so no memory of an app on disk. What an app writes is on the host's disk while it runs. |
 | Old data | None. No upgrade code. |
 
@@ -573,7 +573,7 @@ An app is a server program of a project. It runs in a Playpen microVM on the She
 | 1 | Apps without stored data | planned below, off by default |
 | 2 | Sleep instead of stop | outline |
 | 3 | Secrets and hosts that an app may reach | [files with secrets](#3-secrets-and-hosts) are built, the network is an outline |
-| 4 | `/data` | outline |
+| 4 | `/data` | built |
 
 Hosts, access, approval, previews and rollback are those of 9A. An app takes the place of the site: an environment shows one or the other. Step 1 needs no change in Playpen (checked at `c793682`).
 
@@ -1004,10 +1004,12 @@ Next:
 
 ### 4. `/data`
 
-* A virtio-fs share that only root in the guest can write. The programs of step 1 are not root. So an app with `/data` either runs as root, or Playpen has to map users first (`docs/DESIGN.md`, "Not done yet"). PostgreSQL refuses to run as root. SQLite needs a test with a killed VM before anyone is promised anything.
-* One directory for each production environment, on the local disk also with S3, one writer. In `ProjectFiles`, so that it goes with the project, after the app stopped.
-* No new version can be tried while the old one has the directory. A deploy stops the old VM, starts the new one, and goes back if that isn't healthy. A rollback doesn't undo changes to the data.
-* Virtio-fs has no quota. That needs one of the host's file system, or a second disk in Playpen.
+Built. [Stored data](../docs/operations.md#stored-data) says what it does. It differs from what this plan had first:
+
+* A disk image with ext4 that only the virtual machine mounts, and not a virtio-fs share: programs without root can write
+  to it, its size is the quota, and it can be copied at one instant.
+* A new version is tried on a copy, so nothing has to go back. A rollback asks which data to use.
+* The data hangs on the project, not on its environment: switching production off keeps it.
 
 ## Risks that stay
 

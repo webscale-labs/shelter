@@ -15,8 +15,9 @@ use std::fs::File;
 use std::io::Seek as _;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -32,22 +33,23 @@ use futures::future::{BoxFuture, Fuse};
 use futures::{StreamExt as _, TryStreamExt as _};
 use parking_lot::Mutex;
 use sea_orm::DatabaseConnection;
+use sea_orm::EntityTrait as _;
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 use shelter_effects::app::AppRuntime;
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppVm, MAX_CONNECTIONS, PLACE_MIB, Provided, Refused, START_LIMIT,
-    TokenUse, healthy,
+    App, AppEnd, AppOutput, AppVm, DataUsage, Disk, MAX_CONNECTIONS, PLACE_MIB, Provided, Refused,
+    START_LIMIT, TokenUse, healthy,
 };
 use shelter_effects::{Cgroups, Mask};
 use shelter_proto::pack::DEFAULT_COMPRESSION_LEVEL;
 use shelter_proto::runner::RunnerFileKind;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
-use tokio::time::{Instant, timeout_at};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::time::{Instant, timeout, timeout_at};
 #[cfg(all(
     target_os = "linux",
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -61,10 +63,15 @@ use tokio_util::sync::{CancellationToken, DropGuard, WaitForCancellationFutureOw
 ))]
 use crate::server::app_access;
 use crate::server::app_access::{Access, Consumer, Stamp, Version};
+use crate::server::app_change;
+use crate::server::app_data::{self, DISK_MIB, Disks, Lease};
 use crate::server::background::Background;
 use crate::server::ci_cache::blocking;
+use crate::server::entities::project_app_data;
+use crate::server::enums::BackupKind;
 use crate::server::nar::{NarEvent, NarNode, NarReader};
 use crate::server::nix_cache::Bundle;
+use crate::server::query::scalar;
 use crate::server::secrets::SecretVault;
 #[cfg(all(
     target_os = "linux",
@@ -73,6 +80,7 @@ use crate::server::secrets::SecretVault;
 use crate::server::storage::{self, SITES};
 use crate::server::storage::{ProjectId, Storage};
 use crate::server::text::tail;
+use crate::server::typeid;
 
 /// Why there is no app without [`AppArgs`].
 pub const REFUSAL: &str = "This server runs no apps.";
@@ -98,6 +106,16 @@ pub struct AppArgs {
     /// Without this option, they have no network. It does nothing without `--apps-memory-mib`.
     #[arg(long, env = "SHELTER_APPS_NETWORK")]
     pub apps_network: bool,
+
+    /// Disk space for the stored data of apps, in MiB: three quarters for production, where each app gets 1024,
+    /// and the rest for previews. Without this option, apps store no data. It does nothing without
+    /// `--apps-memory-mib`.
+    #[arg(
+        long,
+        env = "SHELTER_APPS_DATA_MIB",
+        value_parser = clap::value_parser!(u32).range(2048..)
+    )]
+    pub apps_data_mib: Option<u32>,
 }
 
 impl AppArgs {
@@ -125,8 +143,14 @@ const IDLE: Duration = Duration::from_secs(15 * 60);
 /// How often the audit log gets what the running apps used of their HTTP secrets.
 const RECORD: Duration = Duration::from_secs(60);
 
+/// How often the server looks which backups are due.
+const BACKUPS: Duration = Duration::from_secs(5 * 60);
+
 /// How long an app that stops may go on with its open requests.
 const GRACE: Duration = Duration::from_secs(10);
+/// The same once the server stops. The program and its data need up to 10 seconds more, and all of it has to fit into
+/// the time that the server gives.
+const CLOSING_GRACE: Duration = Duration::from_secs(3);
 
 /// The apps that start at once.
 const STARTS: usize = 2;
@@ -157,7 +181,43 @@ const REASON_LOG_BYTES: usize = 1 << 10;
 const OWN_FAULT: &str = "Shelter could not start the app.";
 
 /// Why [`Apps::try_out`] ended early.
-const CHANGED: &str = "The secrets of the app changed while it started. Deploy trunk again.";
+const CHANGED: &str = "The secrets or hosts of the app changed while it started. Try again.";
+
+const MAYBE_LOST: &str =
+    "Its data was still in use when it was stopped. What it wrote and didn't sync may be lost.";
+const STILL_WRITES: &str = "Its data is still being written to the disk of the server.";
+const STOPS_LONG: &str = "The app that is online still stores its data on the disk of this server, so this version was not tried. Try again \
+     once it has stopped.";
+const NOT_COPIED: &str =
+    "The data of the app could not be copied, so this version was not tried. Try again.";
+pub(super) const NO_SPACE: &str = "The disk of this server has no room for a copy of the data, on which a version is tried before \
+                        it goes online.";
+
+/// When the log says that the data of an app that stops is still written. The program itself ends in 5 seconds.
+const WRITES_LONG: Duration = Duration::from_secs(10);
+
+/// When someone may end an app that stops without its data. The log of the server says so then, and again each time that
+/// [`STUCK_AGAIN`] is over.
+const STUCK: Duration = Duration::from_secs(10 * 60);
+const STUCK_AGAIN: Duration = Duration::from_secs(60 * 60);
+
+/// How long an app may start or stop before a copy of its data, and how often that is tried.
+const COPY_WAIT: Duration = Duration::from_secs(120);
+/// When an app that runs is copied again whose data took too long.
+const SLOW_AGAIN: Duration = Duration::from_secs(6 * 60 * 60);
+const COPY_RETRY: Duration = Duration::from_millis(200);
+
+/// How long packing the files of a backup may take, and how well they are packed.
+const PACK_LIMIT: Duration = Duration::from_secs(10 * 60);
+const PACK_LEVEL: i32 = 3;
+
+/// How long an app may take to say how full its disk is.
+const USAGE_LIMIT: Duration = Duration::from_secs(3);
+
+/// Whether people should know.
+fn is_nearly_full(usage: DataUsage) -> bool {
+    usage.used >= usage.size / 10 * 9
+}
 
 /// The app of a deployment.
 #[derive(Clone, Debug)]
@@ -191,6 +251,38 @@ pub enum Closure {
     Sent(PathBuf),
 }
 
+/// A run that only shows whether an app starts.
+pub(super) struct Trial {
+    pub project: ProjectId,
+    pub version: Version,
+    pub app: App,
+    pub package: String,
+    pub closure: Closure,
+    /// For an app with data.
+    pub disk: Option<TrialDisk>,
+    /// It tests a backup: it takes no place that someone else wants, and ends once its deployment is offline.
+    pub is_test: bool,
+}
+
+/// The disk for a [`Trial`], which goes with this.
+pub(super) struct TrialDisk {
+    pub path: tempfile::TempPath,
+    pub size_mib: u32,
+    /// It has no file system yet.
+    pub is_new: bool,
+}
+
+/// How a [`Trial`] ended. The texts are for people.
+#[derive(Debug)]
+pub(super) enum Tried {
+    Healthy,
+    NoPlace,
+    /// The app didn't start.
+    Failed(String),
+    /// It couldn't be tried to its end.
+    Stopped(String),
+}
+
 /// What apps need from the rest of the server.
 #[async_trait]
 pub trait Host: Send + Sync {
@@ -205,6 +297,12 @@ pub trait Host: Send + Sync {
         closure: Closure,
         provided: &Provided,
     ) -> anyhow::Result<Arc<dyn AppVm>>;
+
+    /// Puts an empty file system on `disk`, a file of zeros. All of it has reached the file then.
+    async fn format(&self, disk: &Path) -> anyhow::Result<()>;
+
+    /// Sends the files on `disk`, which nobody else uses, to `out` as the pieces of a `tar`.
+    async fn archive(&self, disk: &Path, out: mpsc::Sender<Vec<u8>>) -> anyhow::Result<()>;
 
     /// Those of the deployments `running` that may go on: [`online`](crate::server::app_access::online).
     async fn online(&self, running: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>>;
@@ -249,6 +347,8 @@ pub struct Status {
     pub reason: Option<String>,
     /// `None` if nobody opened it since the server started.
     pub since: Option<DateTime<Utc>>,
+    /// What its start waits for, for people.
+    pub doing: Option<&'static str>,
 }
 
 /// A server that runs apps.
@@ -284,6 +384,10 @@ pub fn network_files(places: u32) -> u64 {
 
 struct Inner {
     host: Arc<dyn Host>,
+    /// `None` if this server stores no data of apps.
+    disks: Option<Arc<Disks>>,
+    /// The server's disk was full at the last look.
+    was_full: AtomicBool,
     background: Background,
     places: usize,
     starts: Arc<Semaphore>,
@@ -300,7 +404,30 @@ struct State {
     held: HashMap<u64, Holder>,
     /// Who waits for a place that becomes free. It is theirs, not of those who come later.
     waiting: BTreeMap<u64, Holder>,
+    /// Those of `held` that go once someone else wants their place.
+    unneeded: HashMap<u64, CancellationToken>,
     last_ticket: u64,
+    /// The deployments whose runs haven't ended, by their tickets.
+    runs: HashMap<u64, i64>,
+    /// The machines that are being stopped, by the ticket of the run.
+    stopping: HashMap<u64, Stopping>,
+}
+
+/// An app that stops. Its data may still have to get to the disk.
+struct Stopping {
+    deployment: i64,
+    project: ProjectId,
+    preview: bool,
+    began: Instant,
+    vm: Arc<dyn AppVm>,
+}
+
+/// An app that has been storing its data for longer than [`STUCK`].
+#[derive(Clone, Copy, Debug)]
+pub struct Stuck {
+    ticket: u64,
+    pub deployment: i64,
+    pub since: DateTime<Utc>,
 }
 
 /// Who has a place, or wants one.
@@ -340,6 +467,10 @@ enum Phase {
 struct Live {
     ticket: u64,
     holder: Holder,
+    /// It stores data.
+    data: bool,
+    /// What its start waits for, for people.
+    doing: Option<&'static str>,
     /// What it got. `None` until then, and for an app that needs no secrets.
     stamp: Option<Stamp>,
     /// `None` until it is healthy.
@@ -494,6 +625,16 @@ impl State {
         .map(|(id, _)| id)
     }
 
+    /// Frees the places of [`Self::unneeded`].
+    fn end_unneeded(&mut self) {
+        for (ticket, needed) in self.unneeded.drain() {
+            needed.cancel();
+            if let Some(holder) = self.held.get_mut(&ticket) {
+                holder.leaving = true;
+            }
+        }
+    }
+
     /// Lets the app of `deployment` stop. The next visitor starts another run.
     fn retire(&mut self, deployment: i64) {
         let Some(entry) = self.entries.get_mut(&deployment) else {
@@ -560,7 +701,10 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        self.inner.state.lock().held.remove(&self.ticket);
+        let mut state = self.inner.state.lock();
+        state.held.remove(&self.ticket);
+        state.unneeded.remove(&self.ticket);
+        drop(state);
         self.inner.changed.send_replace(());
     }
 }
@@ -570,7 +714,10 @@ struct Ended<'a>(&'a Inner, i64, u64);
 
 impl Drop for Ended<'_> {
     fn drop(&mut self) {
-        self.0.state.lock().retire_run(self.1, self.2);
+        let mut state = self.0.state.lock();
+        state.retire_run(self.1, self.2);
+        state.runs.remove(&self.2);
+        state.stopping.remove(&self.2);
     }
 }
 
@@ -711,18 +858,30 @@ impl Booted {
         }
     }
 
-    /// Stops the program and its virtual machine, and reads the output until then.
-    async fn stop(&mut self) {
+    /// Stops the program and its virtual machine, and reads the output until then. The log says if what it wrote last may
+    /// be lost, and so does the result, which is `false` then.
+    async fn stop(&mut self, log: &Log) -> bool {
         let mut stop = self.vm.stop();
-        tokio::select! {
-            () = &mut stop => {}
+        let mut stop = pin!(async {
+            tokio::select! {
+                is_stored = &mut stop => return is_stored,
+                () = tokio::time::sleep(WRITES_LONG) => log.line(STILL_WRITES),
+            }
+            stop.await
+        });
+        let is_stored = tokio::select! {
+            is_stored = &mut stop => is_stored,
             _ = &mut self.output => stop.await,
-        }
+        };
         // Drops the [`Output`].
         self.output = Fuse::terminated();
         if let Some(recording) = self.recording.take() {
             recording.end().await;
         }
+        if !is_stored {
+            log.line(MAYBE_LOST);
+        }
+        is_stored
     }
 }
 
@@ -749,6 +908,18 @@ enum Failure {
     Failed(String),
 }
 
+/// The project of `deployment`, and its proposal if it is a preview.
+async fn name_of(db: &DatabaseConnection, deployment: i64) -> Option<String> {
+    let sql = "SELECT p.path || coalesce(' (preview of #' || w.scoped_id || ')', '')
+               FROM site_deployments d
+                   JOIN site_environments e ON e.id = d.environment_id
+                   JOIN projects p ON p.id = e.project_id
+                   LEFT JOIN proposals q ON q.id = e.proposal_id
+                   LEFT JOIN work_items w ON w.id = q.work_item_id
+               WHERE d.id = ?";
+    scalar(db, sql, [deployment.into()]).await.ok().flatten()
+}
+
 impl Apps {
     /// Runs up to `places` apps at once, programs of `system`.
     pub fn new(
@@ -762,6 +933,8 @@ impl Apps {
             network: false,
             inner: Arc::new(Inner {
                 host,
+                disks: None,
+                was_full: AtomicBool::new(false),
                 background,
                 places,
                 starts: Arc::new(Semaphore::new(STARTS)),
@@ -776,6 +949,18 @@ impl Apps {
         Self { network, ..self }
     }
 
+    /// The same, and those with data have their disks from `disks`.
+    pub fn with_data(mut self, disks: Disks) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("no app runs yet");
+        inner.disks = Some(Arc::new(disks));
+        self
+    }
+
+    /// `None` if this server stores no data of apps.
+    pub(crate) fn disks(&self) -> Option<&Disks> {
+        self.inner.disks.as_deref()
+    }
+
     /// Stops apps that are idle or may not go on, until the server stops.
     pub fn spawn_checks(&self) {
         let inner = self.inner.clone();
@@ -787,6 +972,108 @@ impl Apps {
                 inner.background.until_close(pause).await;
             }
         });
+    }
+
+    /// The deployments whose apps haven't ended yet.
+    pub(crate) fn running(&self) -> Vec<i64> {
+        self.inner.state.lock().runs.values().copied().collect()
+    }
+
+    /// Lets the server name the apps in its log that it cuts off, as the time to stop is over.
+    pub fn log_cut_off(&self, db: &DatabaseConnection) {
+        let (apps, db) = (self.clone(), db.clone());
+        self.inner.background.on_cut_off(move || {
+            let (running, db) = (apps.running(), db.clone());
+            let changing = apps.disks().map(|disks| disks.all_changing()).unwrap_or_default();
+            async move {
+                for deployment in running {
+                    let app = name_of(&db, deployment).await;
+                    tracing::warn!(
+                        app,
+                        deployment,
+                        "an app is cut off. If it stores data, what it wrote and didn't sync may be lost"
+                    );
+                }
+                for (project, doing) in changing {
+                    let id = typeid::ProjectId::from_uuid(project.uuid());
+                    let path = "SELECT path FROM projects WHERE id = ?";
+                    let project: Option<String> = scalar(&db, path, [id.as_str().into()]).await.ok().flatten();
+                    tracing::warn!(
+                        project,
+                        doing,
+                        "a restore, a rollback or a deletion of the data of an app is cut off. It is done as a whole or not \
+                         at all"
+                    );
+                }
+            }
+        });
+    }
+
+    /// Makes and stores the backups that are due, until the server stops.
+    pub fn spawn_backups(&self) {
+        let apps = self.clone();
+        self.inner.background.spawn(async move {
+            let Some(disks) = apps.inner.disks.clone() else {
+                return;
+            };
+            let next = async || {
+                tokio::select! {
+                    () = tokio::time::sleep(BACKUPS) => {}
+                    () = disks.backups.waiting.notified() => {}
+                }
+            };
+            let background = &apps.inner.background;
+            while background.until_stop(next()).await.is_some() {
+                // What is cut off goes on after the next start.
+                background.until_close(apps.back_up()).await;
+            }
+        });
+    }
+
+    /// Makes the backups that are due, and stores those that wait.
+    pub(crate) async fn back_up(&self) {
+        let Some(disks) = &self.inner.disks else {
+            return;
+        };
+        match disks.is_mounted().await {
+            Ok(true) => {}
+            // It logged why.
+            Ok(false) => return,
+            Err(error) => {
+                tracing::error!("could not look for the data of apps: {error:#}");
+                return;
+            }
+        }
+        match disks.backups.due().await {
+            Ok(due) => {
+                for data in due {
+                    let project = data.project_id.clone();
+                    match self.inner.back_up(disks, data, BackupKind::Time).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(why)) => {
+                            tracing::error!(%project, "no backup of the data of an app: {why}")
+                        }
+                        Err(error) => {
+                            tracing::error!(%project, "no backup of the data of an app: {error:#}");
+                        }
+                    }
+                    // Before the next copy, or those of all apps would be on the disk at once. It logs what fails.
+                    let _ = disks.backups.store_waiting(&project).await;
+                }
+            }
+            Err(error) => tracing::error!("could not look which backups are due: {error:#}"),
+        }
+        // It logs what failed, and tries again the next time.
+        if let Err(error) = disks.backups.store_all().await {
+            tracing::error!("could not look which backups wait: {error:#}");
+        }
+        if let Err(error) = disks.backups.drop_expired().await {
+            tracing::error!("could not delete the backups of deleted data: {error:#}");
+        }
+        self.measure().await;
+        if let Err(error) = app_change::test_backups(self).await {
+            tracing::error!("could not test the backups of apps: {error:#}");
+        }
     }
 
     /// Connects a visitor, who may open it, to `deployed`, and starts that if it doesn't run. The start goes
@@ -828,7 +1115,8 @@ impl Apps {
     }
 
     /// Runs `app`, which is that of `version` and whose closure is the file `sent`, until it is healthy. The
-    /// error says to people why it isn't. If there is no place for it in time, it counts as healthy.
+    /// error says to people why it isn't. If there is no place for it in time, it counts as healthy. One with data
+    /// gets a copy.
     pub async fn try_out(
         &self,
         project: ProjectId,
@@ -837,46 +1125,285 @@ impl Apps {
         package: &str,
         sent: &Path,
     ) -> Result<(), String> {
+        // Before the place: on a server with one, someone may have it and the disk.
+        let disk = match app.data {
+            true => Some(
+                self.copy_for_trial(&typeid::ProjectId::from_uuid(project.uuid()))
+                    .await?,
+            ),
+            false => None,
+        };
+        let trial = Trial {
+            project,
+            version: version.clone(),
+            app: app.clone(),
+            package: package.to_owned(),
+            closure: Closure::Sent(sent.to_owned()),
+            disk,
+            is_test: false,
+        };
+        match self.run_trial(trial).await {
+            Tried::Healthy => Ok(()),
+            Tried::NoPlace => {
+                tracing::info!(
+                    package,
+                    "an app goes online untried, as it got no place or no turn in time"
+                );
+                Ok(())
+            }
+            Tried::Failed(why) | Tried::Stopped(why) => Err(why),
+        }
+    }
+
+    /// Runs an app until it is healthy, and stops it.
+    pub(super) async fn run_trial(&self, trial: Trial) -> Tried {
         let inner = &self.inner;
-        let wait = Instant::now() + TRY_WAIT;
+        let (app, package) = (&trial.app, &*trial.package);
+        let holder = Holder {
+            project: trial.project,
+            preview: false,
+            leaving: false,
+        };
+        let ticket = inner.ticket();
+        let needed = CancellationToken::new();
+        let entered = match trial.is_test {
+            false => {
+                let wait = Instant::now() + TRY_WAIT;
+                inner.enter(ticket, holder, Some(wait)).await
+            }
+            true => inner.enter_unneeded(ticket, holder, &needed),
+        };
+        let Some((_place, turn)) = entered else {
+            return Tried::NoPlace;
+        };
+        let log = Log::default();
+        let deadline = Instant::now() + START_LIMIT;
+        let version = &trial.version;
+        let tried = async {
+            let access = inner.access(app, version, deadline).await;
+            let mut access = access.map_err(Tried::Failed)?;
+            if let Some(disk) = &trial.disk {
+                if disk.is_new {
+                    let formatted = timeout_at(deadline, inner.host.format(&disk.path)).await;
+                    if !matches!(formatted, Ok(Ok(()))) {
+                        tracing::error!(
+                            package,
+                            "could not format a disk for a try: {formatted:?}"
+                        );
+                        return Err(Tried::Stopped(OWN_FAULT.to_owned()));
+                    }
+                }
+                // What waits in the copy to be sent would go out twice.
+                if !app.try_network {
+                    access.provided.hosts.clear();
+                }
+                access.provided.trial = true;
+                access.provided.disk = Some(Disk {
+                    path: disk.path.to_path_buf(),
+                    size_mib: disk.size_mib,
+                });
+            }
+            let runs = async {
+                let closure = trial.closure.clone();
+                let booted = inner.boot(app, package, closure, &access, &log, deadline);
+                let mut booted = booted.await?;
+                drop(turn);
+                let healthy = booted.healthy(app, deadline).await;
+                booted.stop(&log).await;
+                healthy
+            };
+            tokio::select! {
+                healthy = runs => healthy.map_err(|why| match why == OWN_FAULT {
+                    true => Tried::Stopped(why),
+                    false => Tried::Failed(why),
+                }),
+                () = inner.changes(app, version, access.stamp.as_ref(), trial.is_test) => {
+                    Err(Tried::Stopped(CHANGED.to_owned()))
+                }
+            }
+        };
+        let tried = tokio::select! {
+            tried = tried => tried,
+            () = needed.cancelled() => return Tried::NoPlace,
+        };
+        let log = || {
+            let log = log.text();
+            let log = tail(log.trim_end(), REASON_LOG_BYTES);
+            let line = if log.is_empty() { "" } else { "\n" };
+            format!("{line}{log}")
+        };
+        match tried {
+            Ok(()) => Tried::Healthy,
+            Err(Tried::Failed(why)) => Tried::Failed(why + &log()),
+            Err(Tried::Stopped(why)) => Tried::Stopped(why + &log()),
+            Err(tried) => tried,
+        }
+    }
+
+    /// A copy of the data of production of `project` to try a version on, or a new disk if it has none. The error
+    /// says to people why there is none.
+    pub(super) async fn copy_for_trial(
+        &self,
+        project: &typeid::ProjectId,
+    ) -> Result<TrialDisk, String> {
+        let Some(disks) = &self.inner.disks else {
+            return Err(app_data::REFUSAL.to_owned());
+        };
+        let copied = self.inner.copy_for_trial(disks, project).await;
+        copied.unwrap_or_else(|error| {
+            tracing::error!(%project, "could not copy the data of an app for a try: {error:#}");
+            Err(NOT_COPIED.to_owned())
+        })
+    }
+
+    /// Makes a backup of `data` now, which is stored in the background. The inner error is for people.
+    pub(super) async fn back_up_now(
+        &self,
+        data: project_app_data::Model,
+    ) -> anyhow::Result<Result<(), String>> {
+        let disks = self.disks().context("this server stores no data")?;
+        self.inner.back_up(disks, data, BackupKind::Manual).await
+    }
+
+    /// Packs the files on `disk` into a new file without a name in the directory `dir`, as `.tar.zst`. `None` if there
+    /// is no place for the machine that reads them.
+    pub(super) async fn archive(
+        &self,
+        disks: &Disks,
+        project: ProjectId,
+        disk: &Path,
+    ) -> anyhow::Result<Option<File>> {
         let holder = Holder {
             project,
             preview: false,
             leaving: false,
         };
-        let ticket = inner.ticket();
-        let Some((_place, turn)) = inner.enter(ticket, holder, Some(wait)).await else {
-            tracing::info!(
-                package,
-                "an app goes online untried, as it got no place or no turn in time"
-            );
-            return Ok(());
+        let wait = Instant::now() + TRY_WAIT;
+        let entered = self
+            .inner
+            .enter(self.inner.ticket(), holder, Some(wait))
+            .await;
+        let Some((_place, turn)) = entered else {
+            return Ok(None);
         };
-        let log = Log::default();
-        let deadline = Instant::now() + START_LIMIT;
-        let closure = Closure::Sent(sent.to_owned());
-        let tried = async {
-            let access = inner.access(app, version, deadline).await?;
-            let runs = async {
-                let booted = inner.boot(app, package, closure, &access, &log, deadline);
-                let mut booted = booted.await?;
-                drop(turn);
-                let healthy = booted.healthy(app, deadline).await;
-                booted.stop().await;
-                healthy
-            };
-            tokio::select! {
-                healthy = runs => healthy,
-                () = inner.changes(app, version, access.stamp.as_ref()) => Err(CHANGED.to_owned()),
+        let (out, mut pieces) = mpsc::channel::<Vec<u8>>(16);
+        let dir = disk.parent().context("a disk has no directory")?.to_owned();
+        let packed = async {
+            let mut packed =
+                blocking(move || Ok(zstd::Encoder::new(tempfile::tempfile_in(dir)?, PACK_LEVEL)?))
+                    .await?;
+            let mut unchecked = 0;
+            while let Some(piece) = pieces.recv().await {
+                unchecked += piece.len();
+                if unchecked >= 64 << 20 {
+                    unchecked = 0;
+                    ensure!(
+                        disks.free().await? >= app_data::MIN_FREE,
+                        "the disk of this server is full"
+                    );
+                }
+                packed = blocking(move || {
+                    std::io::Write::write_all(&mut packed, &piece)?;
+                    Ok(packed)
+                })
+                .await?;
             }
+            blocking(move || Ok(packed.finish()?)).await
         };
-        let tried = tried.await;
-        tried.map_err(|why| {
-            let log = log.text();
-            let log = tail(log.trim_end(), REASON_LOG_BYTES);
-            let line = if log.is_empty() { "" } else { "\n" };
-            format!("{why}{line}{log}")
-        })
+        let sent = async {
+            let sent = self.inner.host.archive(disk, out).await;
+            drop(turn);
+            sent
+        };
+        let both = async { tokio::try_join!(sent, packed) };
+        let both = tokio::time::timeout(PACK_LIMIT, both).await;
+        let ((), mut file) = both.context("packing the files takes too long")??;
+        std::io::Seek::rewind(&mut file)?;
+        Ok(Some(file))
+    }
+
+    /// Asks the apps of production that run how full their disks are, and says so in the log of those that are nearly
+    /// full.
+    async fn measure(&self) {
+        let Some(disks) = self.disks() else {
+            return;
+        };
+        let running: Vec<_> = {
+            let state = self.inner.state.lock();
+            let of_entry = |entry: &Entry| {
+                let live = entry.live()?;
+                let is_it = live.vm.is_some() && !live.holder.preview;
+                is_it.then(|| (live.holder.project, live.vm.clone(), entry.log.clone()))
+            };
+            state.entries.values().filter_map(of_entry).collect()
+        };
+        for (project, vm, log) in running {
+            let Some(vm) = vm else { continue };
+            // Those without data have none.
+            let Ok(Ok(usage)) = timeout(USAGE_LIMIT, vm.data_usage()).await else {
+                continue;
+            };
+            let before = disks.usage.lock().insert(project, usage);
+            if is_nearly_full(usage) && !before.is_some_and(is_nearly_full) {
+                let (used, size) = (usage.used >> 20, usage.size >> 20);
+                log.line(&format!(
+                    "Its data takes {used} of {size} MiB. It gets an error when the disk is full."
+                ));
+            }
+        }
+    }
+
+    /// How full the disk of production of `project` is, or was when it ran last.
+    pub(super) fn usage(&self, project: ProjectId) -> Option<DataUsage> {
+        self.disks()?.usage.lock().get(&project).copied()
+    }
+
+    /// The same, asked now if the app runs.
+    pub(super) async fn usage_now(
+        &self,
+        project: ProjectId,
+        deployment: Option<i64>,
+    ) -> Option<DataUsage> {
+        let vm = deployment.and_then(|id| {
+            let state = self.inner.state.lock();
+            state.entries.get(&id)?.live()?.vm.clone()
+        });
+        if let Some(vm) = vm
+            && let Ok(Ok(usage)) = timeout(USAGE_LIMIT, vm.data_usage()).await
+        {
+            self.disks()?.usage.lock().insert(project, usage);
+        }
+        self.usage(project)
+    }
+
+    /// Stops the app of production of `project`. The next visitor starts it.
+    pub(super) fn retire_production(&self, project: ProjectId) {
+        self.inner.retire_production(project);
+    }
+
+    /// Whether a test of a backup of `project` would get a place now.
+    pub(super) fn has_place_for_test(&self, project: ProjectId) -> bool {
+        let inner = &self.inner;
+        let state = inner.state.lock();
+        let holder = Holder {
+            project,
+            preview: false,
+            leaving: false,
+        };
+        let next = state.last_ticket + 1;
+        state.waiting.is_empty()
+            && state.fits(inner.places, (next, &holder), |_, _| false)
+            && inner.starts.available_permits() > 0
+    }
+
+    /// How many may start now, and how many places are free.
+    #[cfg(test)]
+    pub fn free(&self) -> (usize, usize) {
+        let held = self.inner.state.lock().held.len();
+        (
+            self.inner.starts.available_permits(),
+            self.inner.places - held,
+        )
     }
 
     /// What the app of `deployment` does. The reason of a failure is for those who may read its log.
@@ -887,6 +1414,7 @@ impl Apps {
                 state: AppPhase::Asleep,
                 reason: None,
                 since: None,
+                doing: None,
             };
         };
         let (phase, reason) = match &entry.phase {
@@ -900,6 +1428,7 @@ impl Apps {
             state: phase,
             reason,
             since: Some(entry.since),
+            doing: entry.live().and_then(|live| live.doing),
         }
     }
 
@@ -915,6 +1444,31 @@ impl Apps {
         }
     }
 
+    /// The apps of `project`, in production or in previews, that have been storing their data for longer than
+    /// [`STUCK`].
+    pub(super) fn stuck(&self, project: ProjectId, preview: bool) -> Vec<Stuck> {
+        let state = self.inner.state.lock();
+        let of_project = state.stopping.iter().filter(|(_, stopping)| {
+            stopping.project == project
+                && stopping.preview == preview
+                && stopping.began.elapsed() >= STUCK
+        });
+        let stuck = of_project.map(|(ticket, stopping)| Stuck {
+            ticket: *ticket,
+            deployment: stopping.deployment,
+            since: Utc::now() - stopping.began.elapsed(),
+        });
+        stuck.collect()
+    }
+
+    /// Ends the app without waiting for its data any longer. Its disk and its place are free once its machine is gone.
+    pub(super) fn give_up(&self, stuck: Stuck) {
+        let state = self.inner.state.lock();
+        if let Some(stopping) = state.stopping.get(&stuck.ticket) {
+            stopping.vm.give_up();
+        }
+    }
+
     /// The newest output of the app of `deployment`, as far as this process has it. The caller has to ask
     /// who may read it.
     pub fn log(&self, deployment: i64) -> Option<String> {
@@ -926,6 +1480,19 @@ impl Apps {
 }
 
 impl Inner {
+    /// Stops the app of production of `project`. The next visitor starts it.
+    fn retire_production(&self, project: ProjectId) {
+        let mut state = self.state.lock();
+        let of_project = |(id, entry): (&i64, &Entry)| {
+            let holder = entry.live()?.holder;
+            (holder.project == project && !holder.preview).then_some(*id)
+        };
+        let ids: Vec<i64> = state.entries.iter().filter_map(of_project).collect();
+        for id in ids {
+            state.retire(id);
+        }
+    }
+
     fn ticket(&self) -> u64 {
         let mut state = self.state.lock();
         state.last_ticket += 1;
@@ -950,7 +1517,11 @@ impl Inner {
             }
             Phase::Asleep => {}
         }
-        if self.background.is_closing() {
+        if self
+            .background
+            .end_of_apps(deployed.app.data)
+            .is_cancelled()
+        {
             return Err(Unavailable::Starting);
         }
         let (start, started) = watch::channel(Start::Pending);
@@ -961,6 +1532,8 @@ impl Inner {
                 preview: deployed.preview,
                 leaving: false,
             },
+            data: deployed.app.data,
+            doing: None,
             stamp: None,
             vm: None,
             started,
@@ -993,11 +1566,12 @@ impl Inner {
         // Ends the connections, and the run for its visitors, however this ends.
         let _gone = live.gone.clone().drop_guard();
         let _ended = Ended(&self, deployed.id, live.ticket);
-        let closing = self.background.closed();
+        self.state.lock().runs.insert(live.ticket, deployed.id);
+        let end_of_apps = self.background.end_of_apps(deployed.app.data);
         let stopped = async {
             tokio::select! {
                 () = live.stop.cancelled() => {}
-                () = closing => {}
+                () = end_of_apps.cancelled() => {}
             }
         };
         tokio::pin!(stopped);
@@ -1007,10 +1581,12 @@ impl Inner {
             () = &mut stopped => Err(Failure::Withdrawn),
             begun = self.begin(&deployed, &live, &log) => begun,
         };
-        let (place, turn, mut booted, deadline) = match begun {
+        // Dropped last: nobody else may have the disk before the machine is gone.
+        let (lease, place, turn, mut booted, deadline) = match begun {
             Ok(begun) => begun,
             Err(failure) => return self.failed(&deployed, &live, &start, &log, failure),
         };
+        let _writing = lease.is_some().then(|| self.background.writing());
         // A program that never answers must not keep others from starting.
         drop(turn);
         let healthy = tokio::select! {
@@ -1020,7 +1596,7 @@ impl Inner {
         };
         if let Err(failure) = healthy {
             self.failed(&deployed, &live, &start, &log, failure);
-            booted.stop().await;
+            self.end(&mut booted, &deployed, live.ticket, &log).await;
             drop(place);
             return;
         }
@@ -1043,7 +1619,7 @@ impl Inner {
                 self.failed(&deployed, &live, &start, &log, failure);
                 // Its open requests end now.
                 live.gone.cancel();
-                booted.stop().await;
+                self.end(&mut booted, &deployed, live.ticket, &log).await;
             }
             () = &mut stopped => {
                 self.state.lock().retire_run(deployed.id, live.ticket);
@@ -1054,16 +1630,172 @@ impl Inner {
                         let _ = changed.changed().await;
                     }
                 };
+                let closing = async {
+                    end_of_apps.cancelled().await;
+                    tokio::time::sleep(CLOSING_GRACE).await;
+                };
                 tokio::select! {
                     () = finished => {}
                     () = tokio::time::sleep(GRACE) => {}
+                    () = closing => {}
                     _ = &mut booted.output => {}
                 }
-                booted.stop().await;
+                self.end(&mut booted, &deployed, live.ticket, &log).await;
                 log.line("The app was stopped.");
             }
         }
         drop(place);
+    }
+
+    /// Stops the app of `deployed`. The log of the app goes with the server, so that of the server says, too, if what
+    /// the app wrote last may be lost, and if storing it takes very long.
+    async fn end(&self, booted: &mut Booted, deployed: &Deployed, ticket: u64, log: &Log) {
+        let began = Instant::now();
+        let stopping = Stopping {
+            deployment: deployed.id,
+            project: deployed.project,
+            preview: deployed.preview,
+            began,
+            vm: booted.vm.clone(),
+        };
+        self.state.lock().stopping.insert(ticket, stopping);
+        let takes_long = async {
+            tokio::time::sleep(WRITES_LONG).await;
+            // Those who wait for a place look for another one.
+            if let Some(holder) = self.state.lock().held.get_mut(&ticket) {
+                holder.leaving = false;
+            }
+            self.changed.send_replace(());
+            let mut next = STUCK;
+            loop {
+                tokio::time::sleep_until(began + next).await;
+                let app = self.name_of(deployed.id).await;
+                tracing::warn!(
+                    app,
+                    deployment = deployed.id,
+                    minutes = next.as_secs() / 60,
+                    "an app that stops is still storing its data. If the disk of the server isn't just slow, a \
+                     maintainer can end the app with Restart or `shl site restart --force`. What isn't stored yet is \
+                     lost then"
+                );
+                next += STUCK_AGAIN;
+            }
+        };
+        let is_stored = tokio::select! {
+            biased;
+            is_stored = booted.stop(log) => is_stored,
+            () = takes_long => unreachable!("it goes on for ever"),
+        };
+        if !is_stored && self.disks.is_some() {
+            let app = self.name_of(deployed.id).await;
+            tracing::warn!(
+                app,
+                deployment = deployed.id,
+                "an app ended before its data was stored. What it wrote and didn't sync may be lost"
+            );
+        }
+    }
+
+    async fn name_of(&self, deployment: i64) -> Option<String> {
+        name_of(self.disks.as_ref()?.db(), deployment).await
+    }
+
+    /// [`Self::enter`] for what can wait: only a place and a turn that are free now, and `needed` fires once
+    /// someone else wants the place.
+    fn enter_unneeded(
+        self: &Arc<Self>,
+        ticket: u64,
+        new: Holder,
+        needed: &CancellationToken,
+    ) -> Option<(Place, OwnedSemaphorePermit)> {
+        let mut state = self.state.lock();
+        if !state.waiting.is_empty() || !state.fits(self.places, (ticket, &new), |_, _| false) {
+            return None;
+        }
+        let turn = self.starts.clone().try_acquire_owned().ok()?;
+        state.held.insert(ticket, new);
+        state.unneeded.insert(ticket, needed.clone());
+        drop(state);
+        let inner = self.clone();
+        Some((Place { inner, ticket }, turn))
+    }
+
+    /// Copies the data of `project`, from its app if that runs. The inner error is for people.
+    async fn copy_for_trial(
+        &self,
+        disks: &Disks,
+        project: &typeid::ProjectId,
+    ) -> anyhow::Result<Result<TrialDisk, String>> {
+        if !disks.is_mounted().await? {
+            return Ok(Err(app_data::AWAY.to_owned()));
+        }
+        let row = || project_app_data::Entity::find_by_id(project.clone()).one(disks.db());
+        let Some(mut data) = row().await? else {
+            let dir = disks.dir_of(project);
+            let file = blocking(move || {
+                let file = app_data::new_file(&dir)?;
+                file.as_file().set_len(u64::from(DISK_MIB) << 20)?;
+                Ok(file)
+            });
+            return Ok(Ok(TrialDisk {
+                path: file.await?.into_temp_path(),
+                size_mib: DISK_MIB,
+                is_new: true,
+            }));
+        };
+        let mut disk = disks.dir_of(project).join(&data.disk);
+        if !disk.try_exists()? {
+            return Ok(Err(app_data::MISSING.to_owned()));
+        }
+        if !disks.backups.has_space(&disk, false).await? {
+            return Ok(Err(NO_SPACE.to_owned()));
+        }
+        let mut to = disks.unfinished(project)?;
+        let deadline = Instant::now() + COPY_WAIT;
+        let mut stops = false;
+        loop {
+            if stops {
+                self.retire_production(project.storage_id());
+            }
+            let vm = self.vm_of(&data);
+            if let Some(vm) = vm {
+                match vm.copy_data(&to).await {
+                    Ok(()) => break,
+                    // It may have stopped meanwhile. If its data takes too long to copy while it stands still, it has to
+                    // stop: it would have to for the backup before the next version, too.
+                    Err(error) => {
+                        stops = true;
+                        tracing::info!("could not copy the data of an app that runs: {error:#}")
+                    }
+                }
+            } else if let Some(_lease) = disks.try_lease_production(project.storage_id()) {
+                to = app_data::copy_to(app_data::lock_disk(&disk).await?, to).await?;
+                break;
+            }
+            if Instant::now() >= deadline {
+                return Ok(Err(STOPS_LONG.to_owned()));
+            }
+            tokio::time::sleep(COPY_RETRY).await;
+            // Another version may have it by now, or a restore replaced it.
+            data = row().await?.context("the data is gone")?;
+            disk = disks.dir_of(project).join(&data.disk);
+        }
+        Ok(Ok(TrialDisk {
+            path: to,
+            size_mib: u32::try_from(data.size_mib)?,
+            is_new: false,
+        }))
+    }
+
+    /// The machine that has the disk of `data`.
+    fn vm_of(&self, data: &project_app_data::Model) -> Option<Arc<dyn AppVm>> {
+        let state = self.state.lock();
+        state
+            .entries
+            .get(&data.last_deployment?)?
+            .live()?
+            .vm
+            .clone()
     }
 
     /// Gets the app of a run as far as its program.
@@ -1072,7 +1804,13 @@ impl Inner {
         deployed: &Deployed,
         live: &Live,
         log: &Log,
-    ) -> Result<(Place, OwnedSemaphorePermit, Booted, Instant), Failure> {
+    ) -> Result<(Option<Lease>, Place, OwnedSemaphorePermit, Booted, Instant), Failure> {
+        // Before the place: on a server with one, the old app has both. And before the look at who is online, which
+        // may change while this waits.
+        let lease = match deployed.app.data {
+            true => Some(self.lease(deployed, live).await?),
+            false => None,
+        };
         // The visitor may have asked for what was online a moment ago.
         match self.host.online(&[(deployed.id, None)]).await {
             Ok(online) if online.contains(&deployed.id) => {}
@@ -1082,13 +1820,36 @@ impl Inner {
                 return Err(Failure::Withdrawn);
             }
         }
+        if let Some((disks, _)) = &lease {
+            // Before the place and the turn, which others need.
+            let say = |what| self.say(deployed, live, what);
+            let prepared = disks.prepare(deployed, |what| say(Some(what))).await;
+            say(None);
+            let prepared = prepared.unwrap_or_else(|error| {
+                tracing::error!(
+                    deployment = deployed.id,
+                    "could not look at the data of an app: {error:#}"
+                );
+                Err(OWN_FAULT.to_owned())
+            });
+            prepared.map_err(Failure::Failed)?;
+        }
         let entered = self.enter(live.ticket, live.holder, None).await;
         let (place, turn) = entered.ok_or(Failure::NoPlace)?;
         log.line("The app starts.");
         let deadline = Instant::now() + START_LIMIT;
         let (app, package, version) = (&deployed.app, &deployed.package, deployed.version());
         let access = self.access(app, &version, deadline).await;
-        let access = access.map_err(Failure::Failed)?;
+        let mut access = access.map_err(Failure::Failed)?;
+        if let Some((disks, lease)) = &lease {
+            let disk = self.disk(disks, lease, deployed, deadline).await;
+            let disk = disk.map_err(Failure::Failed)?;
+            // Those of previews never change.
+            if !deployed.preview {
+                access.stamp = Some(access.stamp.take().unwrap_or_default().with_disk(&disk));
+            }
+            access.provided.disk = Some(disk);
+        }
         // From now on it stops once it would get something else.
         if let Some(live) = self.state.lock().live_of(deployed.id, live.ticket) {
             live.stamp = access.stamp.clone();
@@ -1102,7 +1863,74 @@ impl Inner {
         };
         let booted = self.boot(app, package, closure, &access, log, deadline);
         let booted = booted.await.map_err(Failure::Failed)?;
-        Ok((place, turn, booted, deadline))
+        if let Some((disks, _)) = &lease
+            && let Err(error) = disks.has_started(deployed).await
+        {
+            tracing::error!(
+                deployment = deployed.id,
+                "could not note who has the data of an app: {error:#}"
+            );
+            return Err(Failure::Failed(OWN_FAULT.to_owned()));
+        }
+        let lease = lease.map(|(_, lease)| lease);
+        Ok((lease, place, turn, booted, deadline))
+    }
+
+    /// Says what the start of `deployed` waits for.
+    fn say(&self, deployed: &Deployed, live: &Live, what: Option<&'static str>) {
+        if let Some(live) = self.state.lock().live_of(deployed.id, live.ticket) {
+            live.doing = what;
+        }
+    }
+
+    /// Waits until no other run has the data of `deployed`, and no copy of it is made. That has no limit: visitors
+    /// have their own, and one that comes later finds the app further on.
+    async fn lease(
+        &self,
+        deployed: &Deployed,
+        live: &Live,
+    ) -> Result<(Arc<Disks>, Lease), Failure> {
+        let Some(disks) = &self.disks else {
+            return Err(Failure::Failed(app_data::REFUSAL.to_owned()));
+        };
+        let lease = match disks.try_lease(deployed) {
+            Some(lease) => lease,
+            None => {
+                // The version before this one may not have noticed yet that it has to stop.
+                self.retire_offline().await;
+                self.say(deployed, live, Some(app_data::STILL_STORES));
+                let lease = disks.lease(deployed).await;
+                self.say(deployed, live, None);
+                lease
+            }
+        };
+        Ok((disks.clone(), lease))
+    }
+
+    /// The disk with the data of `deployed`. The error is for people.
+    async fn disk(
+        &self,
+        disks: &Arc<Disks>,
+        lease: &Lease,
+        deployed: &Deployed,
+        deadline: Instant,
+    ) -> Result<Disk, String> {
+        let format = async |path: PathBuf| self.host.format(&path).await;
+        let opened = async {
+            if disks.is_host_full().await? {
+                return Ok(Err(app_data::HOST_FULL.to_owned()));
+            }
+            disks.open(lease, deployed, format).await
+        };
+        let opened = timeout_at(deadline, opened).await;
+        let opened = opened.unwrap_or_else(|_| Err(anyhow::anyhow!("it took too long")));
+        opened.unwrap_or_else(|error| {
+            tracing::error!(
+                deployment = deployed.id,
+                "could not open the data of an app: {error:#}"
+            );
+            Err(OWN_FAULT.to_owned())
+        })
     }
 
     /// What the app gets. The error is for people.
@@ -1121,12 +1949,17 @@ impl Inner {
     }
 
     /// Ends once the app would get something else than `stamp` says.
-    async fn changes(&self, app: &App, version: &Version, stamp: Option<&Stamp>) {
-        let Some(stamp) = stamp else {
-            return std::future::pending().await;
-        };
+    /// With `is_test`, also once its deployment is offline.
+    async fn changes(&self, app: &App, version: &Version, stamp: Option<&Stamp>, is_test: bool) {
         loop {
             tokio::time::sleep(CHECK).await;
+            if let (true, Version::Trial { id, .. }) = (is_test, version)
+                && let Ok(online) = self.host.online(&[(*id, None)]).await
+                && !online.contains(id)
+            {
+                return;
+            }
+            let Some(stamp) = stamp else { continue };
             match self.host.is_current(app, version, stamp).await {
                 Ok(true) => {}
                 Ok(false) => return,
@@ -1265,6 +2098,14 @@ impl Inner {
                 }
                 if looked {
                     comes = state.fits(self.places, (ticket, &new), |_, holder| holder.leaving);
+                    if !comes
+                        && state.fits(self.places, (ticket, &new), |ticket, holder| {
+                            holder.leaving || state.unneeded.contains_key(&ticket)
+                        })
+                    {
+                        state.end_unneeded();
+                        comes = true;
+                    }
                     if !comes && let Some(victim) = state.victim(self.places, (ticket, &new)) {
                         state.retire(victim);
                         comes = true;
@@ -1290,6 +2131,7 @@ impl Inner {
 
     async fn check(&self) {
         self.retire_offline().await;
+        self.retire_if_full().await;
         let mut state = self.state.lock();
         let idle: Vec<i64> = (state.entries.iter())
             .filter(|(_, entry)| {
@@ -1303,6 +2145,71 @@ impl Inner {
             state.retire(id);
         }
         state.clean_up();
+    }
+
+    /// Copies the disk of `data` for a backup, whether its app runs or not.
+    async fn back_up(
+        &self,
+        disks: &Disks,
+        data: project_app_data::Model,
+        kind: BackupKind,
+    ) -> anyhow::Result<Result<(), String>> {
+        let project = data.project_id.storage_id();
+        let vm = self.vm_of(&data);
+        if let Some(vm) = vm {
+            // Its visitors wait during each try, so not every five minutes.
+            let slow = disks.slow.lock().get(&project).copied();
+            if kind == BackupKind::Time && slow.is_some_and(|at| at.elapsed() < SLOW_AGAIN) {
+                return Ok(Ok(()));
+            }
+            let copy = async |to: tempfile::TempPath| {
+                vm.copy_data(&to).await?;
+                Ok(to)
+            };
+            return {
+                let copied = disks.backups.copy(&data, kind, None, copy).await;
+                if copied.is_err() {
+                    disks.slow.lock().insert(project, Instant::now());
+                }
+                copied
+            };
+        }
+        let Some(_lease) = disks.try_lease_production(data.project_id.storage_id()) else {
+            return Ok(Err(
+                "The app starts or stops at the moment. Try again.".to_owned()
+            ));
+        };
+        disks.backups.copy_asleep(&data.project_id, kind).await
+    }
+
+    /// Stops the apps with data if the server's disk is full, before a write of theirs fails.
+    async fn retire_if_full(&self) {
+        let Some(disks) = &self.disks else { return };
+        let is_full = match disks.is_host_full().await {
+            Ok(is_full) => is_full,
+            Err(error) => {
+                tracing::warn!("could not look how full the disk is: {error:#}");
+                return;
+            }
+        };
+        if is_full && !self.was_full.swap(is_full, Ordering::Relaxed) {
+            tracing::error!("the disk is full, so no app with data runs");
+        }
+        self.was_full.store(is_full, Ordering::Relaxed);
+        if !is_full {
+            return;
+        }
+        let mut state = self.state.lock();
+        let with_data = |(id, entry): (&i64, &Entry)| {
+            entry.live()?.data.then(|| {
+                entry.log.line(app_data::HOST_FULL);
+                *id
+            })
+        };
+        let ids: Vec<i64> = state.entries.iter().filter_map(with_data).collect();
+        for id in ids {
+            state.retire(id);
+        }
     }
 
     /// Stops the apps whose deployments are no longer online, or that would get something else now.
@@ -1588,6 +2495,14 @@ impl Host for MicroVms {
         Ok(Arc::new(vm))
     }
 
+    async fn format(&self, disk: &Path) -> anyhow::Result<()> {
+        self.runtime.format(disk).await
+    }
+
+    async fn archive(&self, disk: &Path, out: mpsc::Sender<Vec<u8>>) -> anyhow::Result<()> {
+        self.runtime.archive(disk, out).await
+    }
+
     async fn online(&self, running: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>> {
         Ok(app_access::online(&self.db, running).await?)
     }
@@ -1655,6 +2570,14 @@ impl Host for MicroVms {
         match *self {}
     }
 
+    async fn format(&self, _: &Path) -> anyhow::Result<()> {
+        match *self {}
+    }
+
+    async fn archive(&self, _: &Path, _: mpsc::Sender<Vec<u8>>) -> anyhow::Result<()> {
+        match *self {}
+    }
+
     async fn online(&self, _: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>> {
         match *self {}
     }
@@ -1686,6 +2609,8 @@ mod tests {
             health: None,
             secrets: BTreeSet::new(),
             hosts: BTreeSet::new(),
+            data: false,
+            try_network: false,
         };
         let boot = async || {
             let closure = Closure::Sent(PathBuf::new());
@@ -1723,7 +2648,7 @@ mod tests {
             log.line("The app starts.");
             vm.print(printed);
             read(&mut booted).await;
-            booted.stop().await;
+            booted.stop(&log).await;
             assert!(log.text().ends_with(end), "{}", log.text());
         }
     }

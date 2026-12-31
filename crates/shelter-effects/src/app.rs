@@ -9,6 +9,7 @@ mod runtime;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -61,6 +62,12 @@ pub struct App {
     /// The hosts that the program needs, each with an optional port. Without one, 80 and 443.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hosts: BTreeSet<String>,
+    /// Whether it has a disk whose data stays when it stops.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub data: bool,
+    /// Whether it reaches its hosts also while it is only tried on a copy of its data.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub try_network: bool,
 }
 
 impl App {
@@ -81,6 +88,8 @@ pub const MAX_CONNECTIONS: u64 = 256;
 
 /// Set to `1` for the app of a preview.
 const PREVIEW: &str = "SHELTER_PREVIEW";
+/// Set to `1` for one that only shows whether it starts, so that it sends nothing twice.
+const TRIAL: &str = "SHELTER_TRY";
 
 /// The most characters of the name of a secret.
 const MAX_SECRET_NAME: usize = 64;
@@ -136,6 +145,36 @@ pub struct Provided {
     pub tokens: Vec<Token>,
     /// All that it can reach. Without one, it has no network.
     pub hosts: Vec<Reachable>,
+    /// The disk with its data, if it stores any. Nobody else may use it until the machine is gone.
+    pub disk: Option<Disk>,
+    /// It only shows whether it starts, on a copy of the data.
+    pub trial: bool,
+}
+
+/// A file that is the disk of a virtual machine, with a file system.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Disk {
+    pub path: PathBuf,
+    pub size_mib: u32,
+}
+
+/// Why an app doesn't start, for people. Other errors are faults of this server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// How much of the disk with its data an app uses, in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DataUsage {
+    pub used: u64,
+    pub size: u64,
 }
 
 /// An HTTP secret. The program has the placeholder in the variable `name`. The proxy on the host puts the value
@@ -169,18 +208,6 @@ impl Reachable {
         is_name.then_some((name, port))
     }
 }
-
-/// Why an app can't start, for people: it asks for something that can't be. That is no fault of this server.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Refused(pub String);
-
-impl fmt::Display for Refused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Refused {}
 
 impl Token {
     /// Those of `hosts` that get the value, each with its port. It opens none itself. The ports of databases get
@@ -262,6 +289,8 @@ impl fmt::Debug for Provided {
             .field("files", &self.files.keys())
             .field("tokens", &self.tokens)
             .field("hosts", &self.hosts)
+            .field("disk", &self.disk)
+            .field("trial", &self.trial)
             .finish()
     }
 }
@@ -288,10 +317,26 @@ pub trait AppVm: Send + Sync {
 
     /// Asks the program to end, and kills the VM when it did or after 5 seconds. Returns when nothing of
     /// the app is left on the host. Whoever reads the output goes on reading meanwhile.
-    async fn stop(&self);
+    ///
+    /// Then its data still has to get to the disk, which can be slow. That has no limit while the VM answers. One that
+    /// says nothing for a minute is killed. After a try, nobody needs the data.
+    ///
+    /// `false` if the VM was gone or dead: the disk is as after a power cut, without what the program wrote and didn't
+    /// sync.
+    async fn stop(&self) -> bool;
+
+    /// Lets [`Self::stop`] end the VM without waiting for the data any longer. What isn't on the disk yet is lost, and
+    /// that gives `false`.
+    fn give_up(&self);
 
     /// What it used of its HTTP secrets since it started, also after [`Self::stop`].
     async fn uses(&self) -> Vec<TokenUse>;
+
+    /// Copies the disk with its data to the new file `to`, as a power cut would leave it now. The copy is on the
+    /// host's disk then. The program stands still meanwhile. There is no file if this fails or is dropped.
+    async fn copy_data(&self, to: &Path) -> anyhow::Result<()>;
+
+    async fn data_usage(&self) -> anyhow::Result<DataUsage>;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -427,9 +472,18 @@ mod tests {
         async fn next_output(&self) -> AppOutput {
             std::future::pending().await
         }
-        async fn stop(&self) {}
+        async fn stop(&self) -> bool {
+            true
+        }
+        fn give_up(&self) {}
         async fn uses(&self) -> Vec<TokenUse> {
             Vec::new()
+        }
+        async fn copy_data(&self, _: &Path) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        async fn data_usage(&self) -> anyhow::Result<DataUsage> {
+            unreachable!()
         }
     }
 
@@ -443,6 +497,8 @@ mod tests {
             health: health.map(Into::into),
             secrets: BTreeSet::new(),
             hosts: BTreeSet::new(),
+            data: false,
+            try_network: false,
         };
         let vm = Fake {
             answers: answers.iter().map(|a| a.map(Into::into)).collect(),
@@ -489,6 +545,8 @@ mod tests {
             files: [("KEY".to_owned(), "hunter2".to_owned())].into(),
             tokens: vec![token(&["api.example.com"])],
             hosts: Vec::new(),
+            disk: None,
+            trial: false,
         };
         let text = format!("{provided:?}");
         assert!(text.contains("KEY") && text.contains("STRIPE"), "{text}");

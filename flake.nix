@@ -54,12 +54,22 @@
         test-app = nixpkgs.legacyPackages.${runnerSystem}.writers.writeRustBin "test-app"
           { rustcArgs = [ "--edition=2024" ]; }
           (builtins.readFile ./nix/test-app.rs);
-        # Databases and their usual clients, for the same tests, as SHELTER_TEST_DATABASES.
-        test-databases = with nixpkgs.legacyPackages.${runnerSystem}; buildEnv {
-          name = "test-databases";
-          paths = [ bash coreutils curl openssl postgresql redis ];
-          pathsToLink = [ "/bin" ];
-        };
+        # Databases and their usual clients, for the same tests, as SHELTER_TEST_DATABASES. The program `test-databases`
+        # is an app that stores numbers in its own.
+        test-databases =
+          let
+            pkgs = nixpkgs.legacyPackages.${runnerSystem};
+            python = pkgs.python3.withPackages (packages: [ packages.psycopg2 ]);
+            stores = pkgs.writeShellScriptBin "test-databases" ''
+              export PATH=${nixpkgs.lib.makeBinPath [ python pkgs.postgresql pkgs.coreutils ]}
+              exec python3 ${./nix/test-databases.py}
+            '';
+          in
+          pkgs.buildEnv {
+            name = "test-databases";
+            paths = with pkgs; [ bash coreutils curl openssl postgresql redis stores ];
+            pathsToLink = [ "/bin" ];
+          };
       });
 
       # With the runner, the VMM and the guest image that belong together.

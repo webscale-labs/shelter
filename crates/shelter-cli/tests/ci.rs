@@ -96,10 +96,29 @@ impl Server {
         let previews = json!([
             { "number": 7, "url": "https://web-7-x.example.net", "commitId": "7".repeat(40),
               "next": "waiting", "reason": null,
-              "app": { "state": "running", "reason": null, "since": null, "log": true } },
+              "app": { "state": "running", "reason": null, "since": null, "log": true,
+                       "storesSince": "2026-12-28T10:00:00Z" } },
             { "number": 4, "url": null, "commitId": null, "next": "failed", "reason": "No room." },
         ]);
         json!({ "production": production, "previews": previews, "canMaintain": true })
+    }
+
+    fn data(&self) -> Value {
+        let backup = |id: &str, kind: &str, is_stored: bool, tested: Option<&str>| {
+            json!({
+                "id": id, "kind": kind, "commit": "9".repeat(40), "createdAt": "2026-12-28T10:00:00Z",
+                "isStored": is_stored, "storedBytes": 5, "error": null, "testedAt": tested, "testError": null,
+                "expiresAt": null,
+            })
+        };
+        json!({
+            "sizeMib": 1024, "usedBytes": 700_u64 << 20, "capacityBytes": 1000_u64 << 20, "isUsed": true,
+            "ranAt": null, "isChanging": false, "isElsewhere": false, "canResize": false,
+            "backups": [
+                backup("abak_2", "manual", false, None),
+                backup("abak_1", "time", true, Some("2026-12-28T11:00:00Z")),
+            ],
+        })
     }
 
     fn rest(&mut self, method: &str, resource: &str, body: &[u8]) -> (&'static str, Value) {
@@ -130,6 +149,7 @@ impl Server {
             ("POST", "sites/rollback") => {
                 let body: Value = serde_json::from_slice(body).unwrap();
                 self.online = body["deployment"].as_i64().unwrap();
+                self.restarts.push(body);
                 ("200 OK", self.sites())
             }
             ("POST", "sites/restart") => {
@@ -137,6 +157,15 @@ impl Server {
                 ("200 OK", self.sites())
             }
             ("POST", "sites/deploy") => ("200 OK", self.sites()),
+            ("GET", "sites/data") => ("200 OK", self.data()),
+            ("POST", "sites/backup" | "sites/restore") => {
+                self.restarts.push(serde_json::from_slice(body).unwrap());
+                ("200 OK", self.data())
+            }
+            ("GET", "sites/backups/abak_gone/files") => (
+                "404 Not Found",
+                json!({ "code": "backup_not_found", "message": "The project has no such backup." }),
+            ),
             ("GET", "scratch-runs/7") => {
                 let run = self.run();
                 self.polled += 1;
@@ -398,6 +427,50 @@ fn a_site_is_rolled_back_to_the_deployment_before() {
 }
 
 #[test]
+fn the_data_of_an_app_is_shown_and_restored() {
+    let f = Fixture::new(Server {
+        online: 9,
+        ..Server::default()
+    });
+    let site = |args: &[&str]| f.shl.ok(&f.repo, &[&["site"], args].concat());
+    let (shown, _) = site(&["data", "status"]);
+    assert_contains(&shown, "Data: 700 of 1000 MiB\n");
+    assert_contains(&shown, "on the server's own disk");
+    let row = |line: &str| line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let rows: Vec<String> = shown.lines().rev().take(2).map(row).collect();
+    assert!(
+        rows[0].starts_with("abak_1 time tested 999999999999"),
+        "{rows:?}"
+    );
+    assert!(
+        rows[1].starts_with("abak_2 manual being stored"),
+        "{rows:?}"
+    );
+    site(&["data", "backup"]);
+    site(&["data", "restore", "abak_1", "--untried"]);
+    site(&["rollback", "5", "--data-before"]);
+    assert_eq!(
+        f.server.lock().unwrap().restarts,
+        [
+            json!({}),
+            json!({ "backup": "abak_1", "untried": true }),
+            json!({ "deployment": 5, "data": "before", "untried": false }),
+        ]
+    );
+    // One that fails leaves no file, and one that is there stays.
+    let failed = f.shl.fails(
+        &f.repo,
+        &["site", "data", "download", "abak_gone", "out.tar.zst"],
+    );
+    assert_contains(&failed, "no such backup");
+    assert!(!f.repo.join("out.tar.zst").exists());
+    std::fs::write(f.repo.join("mine"), "x").unwrap();
+    f.shl
+        .fails(&f.repo, &["site", "data", "download", "abak_gone", "mine"]);
+    assert_eq!(std::fs::read(f.repo.join("mine")).unwrap(), b"x");
+}
+
+#[test]
 fn the_log_and_the_restart_of_an_app_are_of_the_one_that_is_named() {
     let f = Fixture::new(Server {
         online: 9,
@@ -414,11 +487,17 @@ fn the_log_and_the_restart_of_an_app_are_of_the_one_that_is_named() {
     assert_contains(&said, "Nobody has opened the app");
     f.shl
         .fails(&f.repo, &["site", "log", "12", "--preview", "7"]);
-    site(&["restart"]);
-    site(&["restart", "--preview", "7"]);
+    let hint = "With --force, it ends now";
+    assert!(!site(&["restart"]).1.contains(hint));
+    assert_contains(&site(&["restart", "--preview", "7"]).1, hint);
+    assert_contains(&site(&["restart", "--force"]).1, "is lost");
     assert_eq!(
         f.server.lock().unwrap().restarts,
-        [json!({}), json!({ "proposal": 7 })]
+        [
+            json!({}),
+            json!({ "proposal": 7 }),
+            json!({ "force": true })
+        ]
     );
 }
 

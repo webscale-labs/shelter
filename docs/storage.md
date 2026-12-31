@@ -26,6 +26,7 @@ shelter_clones       cached full-clone responses and the view each one answers
 shelter_large_clones full clones that are too large to cache
 shelter_archives     (project_id, archive_id): the source archives of releases
 shelter_site_nars    (project_id, nar_id): the hosted sites with the size and the index of each, and the apps
+shelter_app_backups  (project_id, asset_id): the encrypted backups of the data of apps
 Assets               pack files, clone snapshots, release archives, and hosted sites, one namespace
                      per project
 ```
@@ -76,6 +77,10 @@ a new installation writes it. The server doesn't start, and deletes nothing, if
   no ID;
 * the store is empty, though the database lists files.
 
+The folder `app-data/`, with the data of apps, has the ID once more, as it can have
+a file system of its own. If the ID is missing there, the server starts, but no app
+that stores data does: that file system may not be mounted.
+
 The usual cause is a wrong `--data` or bucket, a missing `--s3-bucket`, or a
 `shelter.db` that is gone. Correct the option, or restore the `shelter.db` that
 belongs to the files. If the database is the right one, for example after you
@@ -86,8 +91,8 @@ shelter-server adopt-store --data /path/to/data
 ```
 
 The next start then deletes every stored file that this database doesn't list,
-once it is an hour old. Back up the stored files together with `shelter.db` (as
-`sqlite3 shelter.db ".backup FILE"` copies it, also from a running server): a
+once it is an hour old. Files in `app-data/` stay for 7 days. Back up the stored files together with `shelter.db` (as
+`sqlite3 shelter.db ".backup FILE"` copies it, also from a running server; [how](operations.md#backups)): a
 file that is newer than the restored database goes, too.
 
 ## The operation log

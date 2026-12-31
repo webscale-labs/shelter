@@ -4,7 +4,8 @@
 //! database would all go: with a mistyped `--data`, another bucket, or a `shelter.db` that is gone and
 //! was created again. So the database, the asset store (the directory `assets/` or the bucket), and the
 //! data directory, for the files of [`project_data`](crate::server::project_data), all keep the same ID,
-//! and a server that finds another one, or none beside files, doesn't start. `shelter-server
+//! and a server that finds another one, or none beside files, doesn't start. The directory with the data of apps
+//! has the ID once more, as it can have a file system of its own ([`is_marked`]). `shelter-server
 //! adopt-store` is the way out: it gives them the ID of the database.
 
 use std::path::{Path, PathBuf};
@@ -15,7 +16,7 @@ use rusty_s3::actions::ListObjectsV2;
 use rusty_s3::{Bucket, Credentials, S3Action as _, UrlStyle};
 use treat::assets::sqlx::{self, SqlitePool};
 
-use crate::server::project_data;
+use crate::server::project_data::{self, ProjectFiles};
 use crate::server::storage::Blobs;
 
 /// The file, and the key in a bucket, with the ID. The asset service leaves names alone that it didn't
@@ -52,10 +53,7 @@ impl Places {
     /// Those of the `database` in `data_dir` with `blobs`.
     pub fn new(database: &Path, data_dir: &Path, blobs: &Blobs) -> anyhow::Result<Self> {
         let assets = match blobs {
-            Blobs::Directory(root) => Place::Local {
-                dir: root.clone(),
-                files: vec![root.clone()],
-            },
+            Blobs::Directory(root) => Place::directory(root.clone()),
             Blobs::S3 {
                 endpoint,
                 bucket,
@@ -119,7 +117,19 @@ impl Places {
         for place in [&self.assets, &self.project_files] {
             place.write(&id).await?;
         }
+        if let Place::Local { dir, .. } = &self.project_files {
+            let apps = ProjectFiles::AppData.root(dir);
+            if tokio::fs::try_exists(apps.join(NAME)).await? {
+                Place::directory(apps).write(&id).await?;
+            }
+        }
         Ok(())
+    }
+
+    /// Whether the store of the assets is there, and that of the open database.
+    pub async fn has_assets(&self, pool: &SqlitePool) -> anyhow::Result<bool> {
+        let found = self.assets.read().await?;
+        Ok(found.is_some() && found == stored(pool).await?)
     }
 
     /// The places that have neither files nor an ID. Fails if the files of another belong to another
@@ -160,7 +170,30 @@ impl Places {
     }
 }
 
+/// Whether `dir`, a part of the data directory that can have a file system of its own, has the ID of the database.
+/// Without one, that file system may not be mounted.
+pub(crate) async fn is_marked(pool: &SqlitePool, dir: &Path) -> anyhow::Result<bool> {
+    let found = Place::directory(dir.to_owned()).read().await?;
+    Ok(found.is_some() && found == stored(pool).await?)
+}
+
+/// Creates `dir` with the ID of the database, unless it has another one.
+pub(crate) async fn mark(pool: &SqlitePool, dir: &Path) -> anyhow::Result<()> {
+    let place = Place::directory(dir.to_owned());
+    if place.read().await?.is_some() {
+        bail!("{} belongs to another database", dir.display());
+    }
+    place.write(&load_or_create(pool).await?).await
+}
+
 impl Place {
+    fn directory(dir: PathBuf) -> Self {
+        Self::Local {
+            files: vec![dir.clone()],
+            dir,
+        }
+    }
+
     fn location(&self) -> String {
         match self {
             Self::Local { dir, .. } => dir.display().to_string(),

@@ -37,6 +37,8 @@
 //! | `releases/{tag}/{file}` | the bytes of a published release's file: its source archive, or the NAR of a pinned package |
 //! | `collaborators` | [`CollaboratorSettings`](crate::server::collaborators::CollaboratorSettings): the owner, the collaborators, and the open invites, for a maintainer. Like the writes below it, it takes the guard `?project_id=HEX` (`project_id_mismatch`, 409) |
 //! | `sites` | [`ProjectSites`](crate::server::sites::ProjectSites): the production site and its deployments, newest first, and the previews of draft and open proposals. `app` is there if an app is online: `state` (`running`, `starting`, `asleep`, `failed`), `reason`, `since`, and whether the caller may read its `log` |
+//! | `sites/data` | [`AppDataSummary`](crate::server::app_change::AppDataSummary): the size of the data of production's app, and its backups, for maintainers |
+//! | `sites/backups/{id}/files` | the files in a backup as `.tar.zst`, for maintainers. It can take minutes until the first byte (`404 backup_not_found`, `409 no_place`, `409 ci_busy`) |
 //! | `sites/log?proposal=N\|deployment=N` | the newest output of an app as text, of production without a parameter, for those with a role who may see the output of its checks (`app_not_found`, 404; `no_apps`, 409) |
 //! | `badges/{checks,closure,reproducible,cves}.svg` | a small image for a README ([`badges`](crate::server::badges)); `closure.svg?package=NAME` takes the `default` package without it |
 //! | `nix-cache`, `nix-cache/nix-cache-info` | the `nix-cache-info` of the project's Nix binary cache ([`nix_cache`](crate::server::nix_cache)) |
@@ -133,8 +135,13 @@
 //! | Write | Body | Effect |
 //! | --- | --- | --- |
 //! | `POST sites/rollback` | `{ "deployment": 12 }` | puts an older deployment online (`404 deployment_not_found`, `409 private_inputs` if everyone may open the site and not all its inputs, `409 no_apps` if it is an app and this server runs none, `409 missing_secrets` if it can't get its secrets, or if it names a host that is allowed neither for production nor for previews, or for production while apps have no network) |
+//! | | with `"data": "before"` | the same for an app that stores data, which gets that from before a newer version took over (`404 backup_not_found`). Without it, the data stays. `dataBefore` of the deployment says when that was. It is tried on a copy first, which can take two minutes (`409 app_does_not_start` with the reason, `409 ci_busy`, `409 no_app_data`), or with `"untried": true` not |
+//! | `POST sites/restore` | `{ "backup": "abak_…", "untried": false }` | gives the app of production the data of a backup, in the same way. What it has now becomes a backup. Answers with an [`AppDataSummary`](crate::server::app_change::AppDataSummary) (`404 backup_not_found`, `409 unreadable_backup`, `409 no_backup`, `409 stale_state`) |
+//! | `POST sites/backup` | — | makes a backup of the data of the app now (`409 no_backup`) |
+//! | `POST sites/delete-data` | `{ "project": "owner/name" }` | deletes the data after a last backup. The app starts empty then, and all backups go after 7 days, unless one is restored (`400 wrong_project`, `404 data_not_found`) |
+//! | `POST sites/resize-data` | `{ "sizeMib": 4096 }` | lets the data take more, for server admins (`400 bad_size`, `409 no_app_data`). An app that runs starts again |
 //! | `POST sites/deploy` | — | starts the checks of trunk, which build its site and put it online (`409 ci_busy` while they run, `400 no_trusted_runner` if no runner may build it) |
-//! | `POST sites/restart` | `{}` or `{ "proposal": 7 }` | stops the app of production or of a preview and ends its pause; its next visitor starts it (`404 app_not_found`, `409 no_apps`) |
+//! | `POST sites/restart` | `{}` or `{ "proposal": 7 }` | stops the app of production or of a preview and ends its pause; its next visitor starts it (`404 app_not_found`, `409 no_apps`). With `"force": true`, it ends an app that has been storing its data for longer than 10 minutes, and what isn't stored yet is lost (`409 not_stuck`) |
 //! | `POST sites/allow-data` | `{ "proposal": 7, "commit": "…", "names": ["KEY"], "hosts": [], "private_inputs": [] }` | lets the preview of that commit use these secrets of previews and reach these hosts, each `{ "host": "db.example.com:5432", "allow_private": false }`. The lists are those of its `data` in `GET proposals/7`, or the answer is `409 stale_state` (`403 private_inputs` if the caller can't read all of them, `409 untrusted_build` if a runner built it that may have no secrets) |
 //! | `POST sites/withdraw-data` | `{ "proposal": 7, "commit": "…" }` | takes that back, and stops the app |
 //!
@@ -203,6 +210,7 @@ use crate::server::access;
 use crate::server::api;
 use crate::server::api::{IMMUTABLE_PRIVATE, QueryPairs, attachment, param};
 use crate::server::app_access::{self, UpsertAppSecret};
+use crate::server::app_change::{self, Restore};
 use crate::server::app_hosts::{self, AllowAppHost};
 use crate::server::badges;
 use crate::server::ci_bisect;
@@ -249,7 +257,7 @@ use crate::server::repo::merges;
 use crate::server::scip_index;
 use crate::server::secrets::{self, UpsertProjectSecret};
 use crate::server::site_previews::{self, ShownData};
-use crate::server::sites::{self, Which};
+use crate::server::sites::{self, RollBack, Which};
 use crate::server::ssh_ca;
 use crate::server::storage::ProjectPath;
 use crate::server::visitors;
@@ -557,6 +565,8 @@ async fn resource(
         | ["scip", _]
         | ["sites"]
         | ["sites", "log"]
+        | ["sites", "data"]
+        | ["sites", "backups", _, "files"]
         | ["ci", "bisect"]
         | ["ci", "bisect", _] => {
             let caller = user()?;
@@ -917,13 +927,23 @@ async fn apply(
             )
         }
         (&Method::POST, ["sites", "rollback"]) => {
-            #[derive(Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Rollback {
-                deployment: i64,
-            }
-            let to: Rollback = from_json(body)?;
-            answer(sites::roll_back(state, caller, path.as_str(), to.deployment).await)
+            let to: RollBack = from_json(body)?;
+            answer(boxed(|| sites::roll_back(state, caller, path.as_str(), to)).await)
+        }
+        (&Method::POST, ["sites", "backup"]) => {
+            answer(boxed(|| app_change::back_up(state, caller, path.as_str())).await)
+        }
+        (&Method::POST, ["sites", "delete-data"]) => {
+            let what: app_change::Delete = from_json(body)?;
+            answer(boxed(|| app_change::delete(state, caller, path.as_str(), &what)).await)
+        }
+        (&Method::POST, ["sites", "resize-data"]) => {
+            let to: app_change::Resize = from_json(body)?;
+            answer(app_change::resize(state, caller, path.as_str(), &to).await)
+        }
+        (&Method::POST, ["sites", "restore"]) => {
+            let what: Restore = from_json(body)?;
+            answer(boxed(|| app_change::restore(state, caller, path.as_str(), &what)).await)
         }
         (&Method::POST, ["sites", "deploy"]) => {
             answer(boxed(|| sites::deploy_trunk(state, caller, path.as_str())).await)
@@ -933,9 +953,15 @@ async fn apply(
             #[serde(deny_unknown_fields)]
             struct Restart {
                 proposal: Option<i64>,
+                #[serde(default)]
+                force: bool,
             }
             let app: Restart = from_json(body)?;
-            answer(sites::restart(state, caller, path.as_str(), Which::of(app.proposal)).await)
+            let which = Which::of(app.proposal);
+            match app.force {
+                true => answer(sites::end_app(state, caller, path.as_str(), which).await),
+                false => answer(sites::restart(state, caller, path.as_str(), which).await),
+            }
         }
         (&Method::POST, ["sites", "allow-data"]) => {
             #[derive(Deserialize)]
@@ -1198,6 +1224,35 @@ async fn project_get_nix_forge(
             answer(ci_bisect::get_bisect_run_inner(state, caller, &proj, run_id).await)
         }
         ["sites"] => answer(sites::sites_of(state, caller, &proj).await),
+        ["sites", "data"] => answer(app_change::data_of(state, caller, path.as_str()).await),
+        ["sites", "backups", id, "files"] => {
+            let files = boxed(|| app_change::files(state, caller, path.as_str(), id)).await?;
+            let (name, file, sending) = files;
+            let length = file.metadata()?.len();
+            let pieces = file_body(tokio::fs::File::from_std(file)).into_data_stream();
+            let pieces = futures::StreamExt::inspect(pieces, move |_| {
+                let _until_all_is_sent = &sending;
+            });
+            let mut response = Body::from_stream(pieces).into_response();
+            let headers = response.headers_mut();
+            headers.insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/zstd"),
+            );
+            headers.insert(header::CONTENT_LENGTH, length.into());
+            headers.insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            );
+            headers.insert(
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            );
+            if let Some(value) = attachment(&name) {
+                headers.insert(header::CONTENT_DISPOSITION, value);
+            }
+            Ok(response)
+        }
         ["sites", "log"] => {
             let id = |name| number(query, name).map(|id| id.map(|id| id as i64));
             let which = match (id("proposal")?, id("deployment")?) {

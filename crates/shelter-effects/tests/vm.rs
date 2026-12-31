@@ -21,7 +21,7 @@ use playpen_nix::{
     CacheLimits, CacheScope, Limits, NixRunner, NixSession, RunnerConfig, SessionSpec,
 };
 use shelter_effects::app::{
-    App, AppEnd, AppOutput, AppRuntime, AppVm, Provided, Reachable, Refused, RunningApp,
+    App, AppEnd, AppOutput, AppRuntime, AppVm, Disk, Provided, Reachable, Refused, RunningApp,
     START_LIMIT, Token, healthy,
 };
 use shelter_effects::{
@@ -388,11 +388,16 @@ struct Apps {
 
 impl Apps {
     fn open() -> Option<Self> {
+        Self::with("SHELTER_TEST_APP")
+    }
+
+    /// Those with the package in the variable `package`.
+    fn with(package: &str) -> Option<Self> {
         let Some(image) = std::env::var_os("PLAYPEN_TEST_NIX_IMAGE").map(PathBuf::from) else {
             eprintln!("skipped: PLAYPEN_TEST_NIX_IMAGE not set");
             return None;
         };
-        let package = std::env::var("SHELTER_TEST_APP").expect("SHELTER_TEST_APP");
+        let package = std::env::var(package).expect(package);
         let vmm = std::env::var_os("PLAYPEN_VMM").expect("PLAYPEN_VMM").into();
         let dir = shelter_testing::temp_dir();
         // As after a crash.
@@ -452,30 +457,30 @@ impl Apps {
             .sum()
     }
 
-    /// How many processes are of its VMs. Each has a file of its sandbox among its arguments.
-    fn processes(&self) -> usize {
+    /// The processes of its VMs. Each has a file of its sandbox among its arguments.
+    fn pids(&self) -> Vec<i32> {
         let sandboxes = self.dir.path().join("sandboxes");
         let sandboxes = sandboxes.as_os_str().as_encoded_bytes();
         let processes = std::fs::read_dir("/proc").unwrap().flatten();
-        // One that just ended has none.
-        let arguments = processes.filter_map(|dir| std::fs::read(dir.path().join("cmdline")).ok());
-        arguments
-            .filter(|arguments| {
-                arguments
-                    .windows(sandboxes.len())
-                    .any(|part| part == sandboxes)
+        processes
+            .filter(|dir| {
+                // One that just ended has no arguments.
+                let arguments = std::fs::read(dir.path().join("cmdline")).unwrap_or_default();
+                let mut parts = arguments.windows(sandboxes.len());
+                parts.any(|part| part == sandboxes)
             })
-            .count()
+            .filter_map(|dir| dir.file_name().to_str()?.parse().ok())
+            .collect()
     }
 
     async fn nothing_is_left(&self) {
         let deadline = Instant::now() + Duration::from_secs(60);
-        while self.left() + self.processes() > 0 {
+        while self.left() + self.pids().len() > 0 {
             assert!(
                 Instant::now() < deadline,
                 "{} files and {} processes left",
                 self.left(),
-                self.processes()
+                self.pids().len()
             );
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -490,6 +495,8 @@ fn app(arguments: &[&str]) -> App {
         health: Some("/".into()),
         secrets: Default::default(),
         hosts: Default::default(),
+        data: false,
+        try_network: false,
     }
 }
 
@@ -914,7 +921,7 @@ impl Drop for Server {
 
 /// With TLS, and with a certificate for the name that the app has to check.
 #[tokio::test(flavor = "multi_thread")]
-async fn usual_clients_reach_postgresql_and_redis_by_name() {
+async fn an_app_with_data_and_a_secret_reaches_postgresql_and_redis_by_name() {
     let Some(databases) = std::env::var_os("SHELTER_TEST_DATABASES") else {
         eprintln!("skipped: SHELTER_TEST_DATABASES not set");
         return;
@@ -947,7 +954,7 @@ async fn usual_clients_reach_postgresql_and_redis_by_name() {
             .args(["-subj", "/CN=db", "-keyout", "key.pem", "-out", "cert.pem"])
             .args([
                 "-addext",
-                "subjectAltName=DNS:pg.localhost,DNS:redis.localhost",
+                "subjectAltName=DNS:pg.localhost,DNS:redis.localhost,DNS:web.localhost",
             ]),
     );
     std::fs::write(dir.join("password"), "hunter2-hunter2").unwrap();
@@ -965,7 +972,7 @@ async fn usual_clients_reach_postgresql_and_redis_by_name() {
         let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         free.local_addr().unwrap().port()
     };
-    let (postgres, redis) = (port(), port());
+    let (postgres, redis, web) = (port(), port(), port());
     let _postgres = command("postgres")
         .args([
             "-D",
@@ -1016,7 +1023,14 @@ async fn usual_clients_reach_postgresql_and_redis_by_name() {
         .spawn()
         .map(Server)
         .unwrap();
-    for port in [postgres, redis] {
+    let _web = command("openssl")
+        .args(["s_server", "-www", "-accept", &web.to_string()])
+        .args(["-cert", "cert.pem", "-key", "key.pem"])
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .map(Server)
+        .unwrap();
+    for port in [postgres, redis, web] {
         let deadline = Instant::now() + Duration::from_secs(60);
         while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             assert!(Instant::now() < deadline, "no server at {port}");
@@ -1037,6 +1051,12 @@ async fn usual_clients_reach_postgresql_and_redis_by_name() {
         ask() {{ redis-cli -h redis.localhost -p {redis} --tls --cacert $CA_FILE --sni redis.localhost "$@"; }}
         ask set key value-from-redis; ask get key
         psql "${{db/pg.localhost/redis.localhost}}" -c "select 1" 2>&1 | head -c 300
+        # As in the test of the web ports, the proxy opens this one for the secret, and ends it there. For curl,
+        # `localhost` in a name is always this machine.
+        curl -sS --noproxy "" -H "Authorization: Bearer $STRIPE" https://web.localhost:{web}/
+        [ ! -e /data/rows ] || echo "before: $(wc -l < /data/rows) rows"
+        psql "$db" -Atc "copy t to stdout" > /data/rows
+        psql "$db" -Atc "drop table t"
         "#
     );
     let app = App {
@@ -1045,25 +1065,42 @@ async fn usual_clients_reach_postgresql_and_redis_by_name() {
     };
     let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
     let files = [("CA", read("cert.pem")), ("PASSWORD", read("password"))];
+    let web = format!("web.localhost:{web}");
     let hosts = [
-        format!("pg.localhost:{postgres}"),
-        format!("redis.localhost:{redis}"),
+        &format!("pg.localhost:{postgres}"),
+        &format!("redis.localhost:{redis}"),
+        &web,
     ];
     let provided = Provided {
         files: files.map(|(name, value)| (name.to_owned(), value)).into(),
-        ..with_hosts(&[&hosts[0], &hosts[1]])
+        tokens: vec![Token {
+            name: "STRIPE".into(),
+            header: "authorization".into(),
+            placeholder: "shlsec_placeholder".into(),
+            value: "real-value".into(),
+            hosts: vec![web.clone()],
+        }],
+        disk: disk(&apps, 256).await.disk,
+        ..with_hosts(&hosts.map(|host| &**host))
     };
-    let vm = apps.start_with(&app, &provided).await;
-    let (printed, end) = output(&vm).await;
-    vm.stop().await;
-    assert_eq!(end, AppEnd::Exited(0), "{printed}");
-    for line in [
-        "sum|20000100000\n",
-        "encrypted|t\n",
-        "\n200000\n",
-        "\nOK\nvalue-from-redis\n",
-    ] {
-        assert!(printed.contains(line), "{line} is not in {printed}");
+    let mut printed = String::new();
+    for start in 0..2 {
+        let vm = apps.start_with(&app, &provided).await;
+        let (said, end) = output(&vm).await;
+        vm.stop().await;
+        assert_eq!(end, AppEnd::Exited(0), "{said}");
+        for line in [
+            "sum|20000100000\n",
+            "encrypted|t\n",
+            "\n200000\n",
+            "\nOK\nvalue-from-redis\n",
+            &format!("playpen egress: {web}"),
+        ] {
+            assert!(said.contains(line), "{line} is not in {said}");
+        }
+        assert_eq!(said.contains("before: 200000 rows\n"), start == 1, "{said}");
+        assert!(!said.contains("real-value"), "{said}");
+        printed = said;
     }
     // That port is only open for the other name.
     assert!(printed.contains("Connection refused"), "{printed}");
@@ -1412,7 +1449,7 @@ async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
         _ = start => panic!("it started without its closure"),
         begun = begun => begun.unwrap(),
     }
-    assert_eq!((apps.left(), apps.processes()), (1, 0));
+    assert_eq!((apps.left(), apps.pids().len()), (1, 0));
     drop(ends);
     apps.nothing_is_left().await;
 
@@ -1429,7 +1466,7 @@ async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
             if left == 0 { Poll::Ready(None) } else { polled }
         });
         let started = started.await;
-        let has_vm = apps.processes() > 0;
+        let has_vm = !apps.pids().is_empty();
         drop(start);
         let is_done = started.map(Result::unwrap).is_some();
         apps.nothing_is_left().await;
@@ -1440,4 +1477,479 @@ async fn a_start_that_fails_or_is_cancelled_leaves_nothing() {
     }
     // While it boots, and for each command in it.
     assert!(with_vm >= 3, "{with_vm} of them had a VM");
+}
+
+/// The disk of an app, with a file system.
+async fn disk(apps: &Apps, size_mib: u32) -> Provided {
+    let path = apps.dir.path().join("data.img");
+    let file = std::fs::File::create_new(&path).unwrap();
+    file.set_len(u64::from(size_mib) << 20).unwrap();
+    apps.runtime.format(&path).await.unwrap();
+    Provided {
+        disk: Some(Disk { path, size_mib }),
+        ..Provided::default()
+    }
+}
+
+async fn open(apps: &Apps, app: &App, provided: &Provided) -> RunningApp {
+    let vm = apps.start_with(app, provided).await;
+    let deadline = Instant::now() + START_LIMIT;
+    healthy(&vm, app, deadline).await.unwrap();
+    vm
+}
+
+/// Stops it as the server does, which reads its output meanwhile.
+async fn stop(vm: &RunningApp) {
+    tokio::join!(vm.stop(), output(vm));
+}
+
+/// The body of the answer to a `GET` for `target`.
+async fn body(vm: &RunningApp, target: &str) -> String {
+    let answer = get(vm, target).await;
+    let (_, body) = answer.split_once("\r\n\r\n").unwrap_or_default();
+    body.to_owned()
+}
+
+/// Whether the file system was unmounted, so that no journal is left to read.
+fn is_clean(disk: &Path) -> bool {
+    use std::os::unix::fs::FileExt as _;
+
+    let mut block = [0; 1024];
+    let file = std::fs::File::open(disk).unwrap();
+    file.read_exact_at(&mut block, 1024).unwrap();
+    assert_eq!(block[56..58], [0x53, 0xef], "no ext4");
+    // The state, and the feature that says that the journal has something.
+    block[58] & 1 == 1 && block[96] & 4 == 0
+}
+
+#[tokio::test]
+async fn the_data_of_an_app_outlives_its_machine() {
+    let Some(apps) = Apps::open() else { return };
+    let app = app(&[]);
+    // Without data, there is no folder for it.
+    let vm = apps.start(&app).await;
+    assert_eq!(body(&vm, "/data").await, "");
+    stop(&vm).await;
+
+    let mut provided = disk(&apps, 256).await;
+    let path = provided.disk.clone().unwrap().path;
+    assert!(is_clean(&path));
+    let used = |path: &Path| {
+        use std::os::unix::fs::MetadataExt as _;
+        path.metadata().unwrap().blocks() >> 11
+    };
+    assert!(used(&path) < 32, "{} MiB", used(&path));
+    provided.trial = true;
+    let vm = open(&apps, &app, &provided).await;
+    assert_eq!(body(&vm, "/data").await, "1000 700 []\n");
+    let about = body(&vm, "/about").await;
+    assert!(about.contains("env SHELTER_TRY=1\n"), "{about}");
+    assert_eq!(body(&vm, "/store?one").await, "");
+    stop(&vm).await;
+
+    // Killed, right after it stored something.
+    provided.trial = false;
+    let vm = open(&apps, &app, &provided).await;
+    let about = body(&vm, "/about").await;
+    assert!(!about.contains("SHELTER_TRY"), "{about}");
+    assert_eq!(body(&vm, "/store?two").await, "one");
+    drop(vm);
+    apps.nothing_is_left().await;
+    assert!(!is_clean(&path));
+
+    // A process that stays behind keeps nobody from unmounting the disk.
+    let vm = open(&apps, &app, &provided).await;
+    assert_eq!(body(&vm, "/store?three").await, "two");
+    assert_eq!(body(&vm, "/linger").await, "lingers\n");
+    let stopped = Instant::now();
+    stop(&vm).await;
+    assert!(stopped.elapsed() < Duration::from_secs(4));
+    assert!(is_clean(&path));
+
+    // Full, it still answers. Then it grows.
+    let vm = open(&apps, &app, &provided).await;
+    let filled = body(&vm, "/fill-data").await;
+    assert!(filled.contains("No space left on device"), "{filled}");
+    let usage = vm.data_usage().await.unwrap();
+    assert!(usage.size < 256 << 20 && usage.used > usage.size * 9 / 10);
+    assert_eq!(body(&vm, "/").await, "Hello from a microVM.\n");
+    stop(&vm).await;
+    let file = std::fs::File::options().write(true).open(&path).unwrap();
+    file.set_len(1 << 30).unwrap();
+    let vm = open(&apps, &app, &provided).await;
+    let usage = vm.data_usage().await.unwrap();
+    assert!(usage.size > 900 << 20, "{usage:?}");
+    assert_eq!(body(&vm, "/store?four").await, "three");
+    stop(&vm).await;
+    apps.nothing_is_left().await;
+}
+
+/// A process with much memory has its files for a moment after it was killed.
+#[tokio::test]
+async fn a_stop_keeps_what_was_written_last() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 256).await);
+    let path = &provided.disk.as_ref().unwrap().path;
+    let mut last = String::new();
+    for round in 0..10 {
+        let vm = open(&apps, &app, &provided).await;
+        let next = format!("round-{round}");
+        assert_eq!(body(&vm, &format!("/stay?{next}")).await, last);
+        stop(&vm).await;
+        assert!(is_clean(path), "{next}");
+        last = next;
+    }
+}
+
+/// The disk of the server is slow, so unmounting takes a while: here, all of the machine stands still.
+#[tokio::test]
+async fn a_stop_waits_for_a_slow_disk() {
+    let Some(mut apps) = Apps::open() else { return };
+    apps.runtime = apps.runtime.with_silence(Duration::from_secs(10));
+    assert!(stands_still(&apps, Some(Duration::from_secs(8))).await);
+}
+
+#[tokio::test]
+async fn a_dead_machine_does_not_hold_up_a_stop() {
+    let Some(mut apps) = Apps::open() else { return };
+    apps.runtime = apps.runtime.with_silence(Duration::from_secs(3));
+    let began = Instant::now();
+    assert!(!stands_still(&apps, None).await);
+    assert!(began.elapsed() < Duration::from_secs(15));
+    apps.nothing_is_left().await;
+}
+
+/// The disk of a machine never gets done. Someone ends it, and the next start has all that was synced.
+#[tokio::test]
+async fn a_stop_that_takes_too_long_can_be_ended() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 256).await);
+    let vm = open(&apps, &app, &provided).await;
+    body(&vm, "/store?synced").await;
+    let began = Instant::now();
+    let (is_stored, ()) = tokio::join!(vm.stop(), async {
+        output(&vm).await;
+        for pid in apps.pids() {
+            // SAFETY: it only sends a signal, to a process of this test.
+            unsafe { libc::kill(pid, libc::SIGSTOP) };
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        vm.give_up();
+    });
+    assert!(!is_stored);
+    assert!(began.elapsed() < Duration::from_secs(10));
+    apps.nothing_is_left().await;
+    let vm = open(&apps, &app, &provided).await;
+    assert_eq!(body(&vm, "/store?next").await, "synced");
+    stop(&vm).await;
+}
+
+/// The machine stands still for so long once the program ended, or for ever. Whether its data was stored.
+async fn stands_still(apps: &Apps, long: Option<Duration>) -> bool {
+    let (app, provided) = (app(&[]), disk(apps, 256).await);
+    let vm = open(apps, &app, &provided).await;
+    body(&vm, "/stay?last").await;
+    let (is_stored, ()) = tokio::join!(vm.stop(), async {
+        output(&vm).await;
+        let machine = apps.pids();
+        let signal = |signal| {
+            for pid in &machine {
+                // SAFETY: it only sends a signal, to a process of this test.
+                unsafe { libc::kill(*pid, signal) };
+            }
+        };
+        signal(libc::SIGSTOP);
+        if let Some(long) = long {
+            tokio::time::sleep(long).await;
+            signal(libc::SIGCONT);
+        }
+    });
+    assert_eq!(is_clean(&provided.disk.unwrap().path), is_stored);
+    is_stored
+}
+
+#[tokio::test]
+async fn a_stop_does_not_wait_for_a_copy() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 2048).await);
+    let vm = open(&apps, &app, &provided).await;
+    let filled = body(&vm, "/fill-data").await;
+    assert!(filled.contains("No space left on device"), "{filled}");
+    let to = apps.dir.path().join("copy.img");
+    let (copied, took) = tokio::join!(vm.copy_data(&to), async {
+        // Until the program stands still.
+        let answers =
+            async || tokio::time::timeout(Duration::from_millis(100), body(&vm, "/")).await;
+        while answers().await.is_ok() {}
+        let stopped = Instant::now();
+        stop(&vm).await;
+        stopped.elapsed()
+    });
+    copied.unwrap_err();
+    assert!(!to.exists());
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(is_clean(&provided.disk.unwrap().path));
+}
+
+/// The names are the program's, so nothing here may follow or believe them.
+#[tokio::test]
+async fn the_files_of_a_disk_come_as_a_tar() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 256).await);
+    let path = provided.disk.clone().unwrap().path;
+    let vm = open(&apps, &app, &provided).await;
+    body(&vm, "/store?one").await;
+    assert_eq!(body(&vm, "/odd-names").await, "made\n");
+    // As a copy of a disk in use, which was never unmounted.
+    let copy = apps.dir.path().join("copy.img");
+    vm.copy_data(&copy).await.unwrap();
+    stop(&vm).await;
+    for disk in [path, copy] {
+        let (out, mut pieces) = tokio::sync::mpsc::channel(4);
+        let received = async {
+            let mut all = Vec::new();
+            while let Some(piece) = pieces.recv().await {
+                all.extend(piece);
+            }
+            all
+        };
+        let (sent, all) = tokio::join!(apps.runtime.archive(&disk, out), received);
+        sent.unwrap();
+        let text = String::from_utf8_lossy(&all);
+        for name in [
+            "./value",
+            "./\u{1b}[31mred",
+            "../../etc/passwd",
+            "./many/19999",
+        ] {
+            assert!(text.contains(name), "{name:?}");
+        }
+        // Whole blocks, and two of zeros at the end.
+        assert_eq!(all.len() % 512, 0);
+        assert!(all.ends_with(&[0; 1024]), "{} bytes", all.len());
+    }
+    // Whoever doesn't read on ends it.
+    let (out, pieces) = tokio::sync::mpsc::channel(1);
+    drop(pieces);
+    let path = provided.disk.unwrap().path;
+    apps.runtime.archive(&path, out).await.unwrap_err();
+    apps.nothing_is_left().await;
+}
+
+#[tokio::test]
+async fn a_second_machine_waits_for_the_disk() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 256).await);
+    let first = open(&apps, &app, &provided).await;
+    body(&first, "/store?one").await;
+    let second = open(&apps, &app, &provided);
+    tokio::pin!(second);
+    let early = tokio::time::timeout(Duration::from_secs(5), &mut second).await;
+    assert!(early.is_err());
+    assert_eq!(body(&first, "/store?two").await, "one");
+    // It isn't stopped, as if the server had lost it.
+    drop(first);
+    let second = second.await;
+    assert_eq!(body(&second, "/store?three").await, "two");
+    stop(&second).await;
+}
+
+#[tokio::test]
+async fn a_copy_of_the_data_starts_beside_the_app() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 1024).await);
+    let vm = open(&apps, &app, &provided).await;
+    body(&vm, "/store?one").await;
+    let to = apps.dir.path().join("copy.img");
+    vm.copy_data(&to).await.unwrap();
+    assert_eq!(body(&vm, "/store?two").await, "one");
+    let copy = Provided {
+        disk: Some(Disk {
+            path: to.clone(),
+            size_mib: 1024,
+        }),
+        ..Provided::default()
+    };
+    let other = open(&apps, &app, &copy).await;
+    assert_eq!(body(&other, "/store?of the copy").await, "one");
+    stop(&other).await;
+    assert_eq!(body(&vm, "/store?three").await, "two");
+    // It keeps what is there already.
+    vm.copy_data(&to).await.unwrap_err();
+    stop(&vm).await;
+    let late = apps.dir.path().join("late.img");
+    vm.copy_data(&late).await.unwrap_err();
+    assert!(!late.exists());
+}
+
+/// SQLite confirms a commit before the disk has that its journal is gone, and a copy without that takes the commit back.
+#[tokio::test]
+async fn a_copy_has_what_was_written_before_it() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 256).await);
+    let vm = open(&apps, &app, &provided).await;
+    body(&vm, "/write?unsynced").await;
+    let path = apps.dir.path().join("copy.img");
+    vm.copy_data(&path).await.unwrap();
+    stop(&vm).await;
+    let size_mib = 256;
+    let copy = Provided {
+        disk: Some(Disk { path, size_mib }),
+        ..Provided::default()
+    };
+    let other = open(&apps, &app, &copy).await;
+    assert_eq!(body(&other, "/store?x").await, "unsynced");
+    stop(&other).await;
+}
+
+/// More than the memory of the machine.
+#[tokio::test]
+async fn an_app_serves_a_large_file_of_its_data_and_all_comes_as_a_tar() {
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 1024).await);
+    let vm = open(&apps, &app, &provided).await;
+    body(&vm, "/fill-data").await;
+    stop(&vm).await;
+    let vm = open(&apps, &app, &provided).await;
+    let mut stream = request(&vm, "/filled", "").await;
+    let (mut head, mut piece) = (Vec::new(), vec![0; 1 << 20]);
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await.unwrap());
+    }
+    let mut served = 0;
+    loop {
+        let read = stream.read(&mut piece).await.unwrap();
+        if read == 0 {
+            break;
+        }
+        assert!(piece[..read].iter().all(|byte| *byte == 1));
+        served += read;
+    }
+    let head = String::from_utf8(head).unwrap();
+    assert!(
+        head.contains(&format!("Content-Length: {served}\r\n")),
+        "{served} {head}"
+    );
+    assert!(served > 800 << 20, "{served}");
+    assert_eq!(body(&vm, "/").await, "Hello from a microVM.\n");
+    stop(&vm).await;
+    let disk = provided.disk.unwrap().path;
+    let (out, mut pieces) = tokio::sync::mpsc::channel::<Vec<u8>>(16);
+    let received = async {
+        let mut bytes = 0;
+        while let Some(piece) = pieces.recv().await {
+            bytes += piece.len();
+        }
+        bytes
+    };
+    let (sent, bytes) = tokio::join!(apps.runtime.archive(&disk, out), received);
+    sent.unwrap();
+    assert!(bytes > 800 << 20, "{bytes}");
+}
+
+#[tokio::test]
+async fn damaged_data_is_neither_used_nor_formatted() {
+    use std::os::unix::fs::FileExt as _;
+
+    let Some(apps) = Apps::open() else { return };
+    let (app, provided) = (app(&[]), disk(&apps, 256).await);
+    let path = provided.disk.clone().unwrap().path;
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    // Its first block, and those that would replace it.
+    let mut whole = vec![0; 256 << 20];
+    file.read_exact_at(&mut whole, 0).unwrap();
+    for at in (0..whole.len()).step_by(1 << 20) {
+        file.write_all_at(&[0x5a; 4096], at as u64).unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+    let start = (apps.runtime).start(&app, &apps.package, &provided, apps.unpack());
+    let error = start.await.err().unwrap();
+    let refused = error.downcast::<Refused>().unwrap();
+    assert_eq!(
+        refused.0,
+        "The data of the app is damaged. Restore a backup."
+    );
+    assert!(std::fs::read(&path).unwrap() == before);
+    apps.nothing_is_left().await;
+}
+
+/// Kills the machine of two databases while they commit, 5 times or `SHELTER_TEST_KILLS`.
+#[tokio::test]
+async fn databases_keep_what_they_confirmed() {
+    let Some(apps) = Apps::with("SHELTER_TEST_DATABASES") else {
+        return;
+    };
+    let kills = std::env::var("SHELTER_TEST_KILLS").map_or(5, |kills| kills.parse().unwrap());
+    let app = App {
+        command: vec!["bin/test-databases".into()],
+        ..app(&[])
+    };
+    let provided = disk(&apps, 1024).await;
+    let mut confirmed: BTreeMap<String, u64> = BTreeMap::new();
+    let mut seed = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .subsec_nanos();
+    for kill in 0..=kills {
+        let vm = apps.start_with(&app, &provided).await;
+        let (mut said, mut read) = (String::new(), 0);
+        let (mut kept, mut until, mut began) = (0, None, None);
+        loop {
+            let output = match until {
+                Some(until) => match tokio::time::timeout_at(until, vm.next_output()).await {
+                    Ok(output) => output,
+                    Err(_) => break,
+                },
+                None => vm.next_output().await,
+            };
+            let AppOutput::Text(text) = output else {
+                panic!("{output:?}\n{said}");
+            };
+            said.push_str(&String::from_utf8(text).unwrap());
+            while let Some(end) = said[read..].find('\n') {
+                let line = &said[read..read + end];
+                read += end + 1;
+                let words: Vec<&str> = line.split(' ').collect();
+                match words[..] {
+                    ["kept", name, last, state] => {
+                        let last: u64 = last.parse().unwrap();
+                        let least = confirmed.get(name).copied().unwrap_or_default();
+                        assert!(state == "whole" && last >= least, "{line}, not {least}");
+                        confirmed.insert(name.to_owned(), last);
+                        kept += 1;
+                    }
+                    [name @ ("sqlite" | "postgres"), last] => {
+                        assert_eq!(kept, 2, "{said}");
+                        confirmed.insert(name.to_owned(), last.parse().unwrap());
+                        if until.is_none() {
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            let wait = Duration::from_millis(u64::from(seed >> 16) % 1500);
+                            let now = Instant::now();
+                            (until, began) = (Some(now + wait), Some((now, confirmed.clone())));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if until.is_some_and(|until| Instant::now() >= until) {
+                break;
+            }
+        }
+        let (since, before) = began.unwrap();
+        let rate = |name| {
+            (confirmed[name] - before.get(name).unwrap_or(&0)) as f64
+                / since.elapsed().as_secs_f64()
+        };
+        eprintln!(
+            "{kill}: {confirmed:?}, a second: sqlite {:.0}, postgres {:.0}",
+            rate("sqlite"),
+            rate("postgres")
+        );
+        drop(vm);
+    }
+    apps.nothing_is_left().await;
 }

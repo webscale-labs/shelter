@@ -58,8 +58,9 @@ shl ci debug start JOB | list JOB
 shl ci debug exec SESSION [--drv NAME] [--cwd DIR] [--timeout SECS] -- COMMAND…
 shl ci debug read | write | ls | rebuild | checkpoint | reset | diff SESSION …
 shl ci debug apply | promote | shell | stop SESSION …
-shl site status [--json] | rollback [DEPLOYMENT] | deploy [--remote R]
-shl site log [DEPLOYMENT | --preview PROPOSAL] | restart [--preview PROPOSAL]
+shl site status [--json] | rollback [DEPLOYMENT] [--data-before] [--untried] | deploy [--remote R]
+shl site log [DEPLOYMENT | --preview PROPOSAL] | restart [--preview PROPOSAL] [--force]
+shl site data status [--json] | backup | restore BACKUP [--untried] | download BACKUP FILE
 shl dev [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- COMMAND…]
 shl nix develop | run [TARGET[#ATTR]] [--rev REV] [--no-cache] [--remote R] [-- ARGS…]
 shl nix eval ATTR_PATH [-r REV] [--project PROJECT] [--json]          alias: shl flake
@@ -483,6 +484,12 @@ shl site log           # the newest output of the app that is online
 shl site log 12        # that of deployment 12
 shl site log --preview 7      # that of the preview of proposal 7
 shl site restart --preview 7  # stops that app and ends its pause; its next visitor starts it
+shl site restart --force      # ends an app that has been storing its data for over 10 minutes, without the rest of it
+shl site rollback 12 --data-before      # deployment 12 with the data from just before a newer version got it
+shl site data status                    # how much the app stores, and its backups
+shl site data backup                    # makes one now
+shl site data restore abak_…            # gives the app the data of a backup
+shl site data download abak_… data.tar.zst  # its files
 ```
 
 * Everyone who can read the project can use `status`. The others need a maintainer, but for `log`: it needs a
@@ -490,6 +497,9 @@ shl site restart --preview 7  # stops that app and ends its pause; its next visi
 * `log` and `restart` are for [apps](operations.md#apps). On a terminal, `log` leaves out what would act on
   it, such as escape sequences.
 * A rollback holds until a push changes the site, or until someone runs `deploy`.
+* An app that [stores data](operations.md#stored-data) is tried on a copy of that before a rollback or a restore,
+  which can take some minutes. `--untried` leaves that out. A rollback keeps the data of today, unless you say
+  `--data-before`. Deleting the data and changing its size work on the web only.
 * `deploy` starts the checks of trunk and doesn't wait for them. It works with an unchanged site too.
 * `status` also says why a deployment failed, or why no runner can build the site. It lists the previews of
   proposals, also if production is off.

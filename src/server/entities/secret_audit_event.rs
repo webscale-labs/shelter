@@ -1,10 +1,12 @@
 //! Audit log of the secrets of a project: each use by a CI job or effect, the apps that got them, and who
-//! changed them. Also of the hosts of its apps, which are changed in the same way.
+//! changed them. Also of the hosts of its apps, which are changed in the same way, and of the data of its app.
 
 use sea_orm::entity::prelude::*;
 
 use crate::server::enums::AppEnvironment;
-use crate::server::typeid::{ProjectId, ProjectSecretId, SecretAuditId, UserId};
+use crate::server::typeid::{
+    ProjectAppBackupId, ProjectId, ProjectSecretId, SecretAuditId, UserId,
+};
 
 #[sea_orm::model]
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel)]
@@ -29,7 +31,9 @@ pub struct Model {
     /// way. `"secret_set"`, `"secret_replaced"` and `"secret_deleted"`: `actor_id`
     /// did that. `"preview_allowed"` and `"preview_withdrawn"`: they allowed it for the preview of `commit_id`, or
     /// took that back. `"host_allowed"`, `"private_host_allowed"` and `"host_removed"`: they changed `host` of the
-    /// apps, and the second one says that it may lead to private addresses.
+    /// apps, and the second one says that it may lead to private addresses. `"data_backed_up"`, `"data_restored"`,
+    /// `"data_downloaded"`, `"data_deleted"`, `"data_resized"` and `"data_given_up"`: they did that with the data of the app, and
+    /// `commit_id` is that of the backup.
     pub action: String,
     pub hit_count: i64,
     pub created_at: DateTimeUtc,
@@ -40,6 +44,8 @@ pub struct Model {
     pub commit_id: Option<String>,
     /// That of a secret or host of apps.
     pub environment: Option<AppEnvironment>,
+    /// Of the data of an app. The backup may be gone.
+    pub backup_id: Option<ProjectAppBackupId>,
     #[sea_orm(belongs_to, from = "project_id", to = "id", on_delete = "Cascade")]
     pub project: BelongsTo<super::project::Entity>,
     #[sea_orm(belongs_to, from = "secret_id", to = "id", on_delete = "SetNull")]

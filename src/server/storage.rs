@@ -66,6 +66,7 @@ use shelter_proto::pb;
 use tokio::io::{AsyncRead, ReadBuf};
 use tokio::time::Instant;
 use treat::assets::AssetBytes;
+use treat::assets::AssetError;
 use treat::assets::AssetId;
 use treat::assets::AssetNamespace;
 use treat::assets::AssetPart;
@@ -101,6 +102,7 @@ pub const CLONES: &str = "clones";
 pub const ARCHIVES: &str = "archives";
 pub const NARS: &str = "nars";
 pub const SITES: &str = "sites";
+pub const APP_DATA: &str = "app-data";
 
 /// How many times a writer tries to publish an operation while other writers take its sequence
 /// number first.
@@ -300,6 +302,12 @@ CREATE TABLE IF NOT EXISTS shelter_site_nars (
     files TEXT NOT NULL,
     PRIMARY KEY (project_id, nar_id)
 );
+-- The backups of the data of apps, each referenced by `APP_DATA`. `project_app_backups` says what they are.
+CREATE TABLE IF NOT EXISTS shelter_app_backups (
+    project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
+    asset_id TEXT NOT NULL,
+    PRIMARY KEY (project_id, asset_id)
+) WITHOUT ROWID;
 -- Not `WITHOUT ROWID` either.
 CREATE TABLE IF NOT EXISTS shelter_closure_snapshots (
     project_id BLOB NOT NULL REFERENCES shelter_projects (project_id),
@@ -493,6 +501,9 @@ pub struct Storage {
     description: String,
     /// The local directory of the database, which also holds the jj caches (`jj/`).
     local_dir: PathBuf,
+    places: Places,
+    /// Where the bytes of the assets are, if that is a local directory.
+    assets_dir: Option<PathBuf>,
 }
 
 /// The directory of the `database`.
@@ -524,12 +535,14 @@ impl Storage {
         let pool = SqlitePool::connect_with(options)
             .await
             .with_context(|| format!("failed to open {}", database.display()))?;
+        let mut assets_dir = None;
         let (builder, location) = match blobs {
             Blobs::Directory(root) => {
                 std::fs::create_dir_all(&root)
                     .with_context(|| format!("failed to create {}", root.display()))?;
                 let root = std::fs::canonicalize(&root)?;
                 let location = root.display().to_string();
+                assets_dir = Some(root.clone());
                 (AssetService::builder(DirectoryStore::new(root)), location)
             }
             Blobs::S3 {
@@ -563,6 +576,8 @@ impl Storage {
             assets,
             description,
             local_dir,
+            places,
+            assets_dir,
         })
     }
 
@@ -574,6 +589,18 @@ impl Storage {
         places.adopt(&storage.pool).await?;
         storage.pool.close().await;
         Ok(())
+    }
+
+    /// Checks that `blobs` and the files beside the `database` belong to it, as the server does before it starts, and
+    /// marks those that are empty. For a command that makes files there.
+    pub async fn bind(&self, database: &Path, blobs: &Blobs) -> anyhow::Result<()> {
+        let places = Places::new(database, &self.local_dir, blobs)?;
+        places.bind(&self.pool).await
+    }
+
+    /// The directory with the bytes of the assets, unless they are in S3.
+    pub fn assets_dir(&self) -> Option<&Path> {
+        self.assets_dir.as_deref()
     }
 
     pub fn description(&self) -> &str {
@@ -922,6 +949,10 @@ impl Storage {
             (
                 SITES,
                 "DELETE FROM shelter_site_nars WHERE project_id = ? RETURNING nar_id",
+            ),
+            (
+                APP_DATA,
+                "DELETE FROM shelter_app_backups WHERE project_id = ? RETURNING asset_id",
             ),
         ] {
             let ids: Vec<String> = sqlx::query_scalar(delete)
@@ -1356,6 +1387,31 @@ impl Storage {
         Ok(in_time(self.assets.read(&namespace, &id, referrer, range)).await??)
     }
 
+    /// Opens the backup `id`. `None` if it is gone, though the rest of the store is there.
+    pub(super) async fn read_backup(
+        &self,
+        project: ProjectId,
+        id: &str,
+    ) -> ApiResult<Option<AssetBytes>> {
+        let Ok(id) = id.parse::<AssetId>() else {
+            return Ok(None);
+        };
+        let namespace = project.namespace();
+        let read = in_time(self.assets.read(&namespace, &id, APP_DATA, None)).await?;
+        if let Err(AssetError::Store(error)) = &read
+            && (error.kind() == std::io::ErrorKind::NotFound
+                // The answer of an S3 server, of which the asset service keeps only the text.
+                || error.to_string().contains(" gave status 404"))
+            // As with a file system that isn't mounted, or a bucket that is gone.
+            && in_time(self.places.has_assets(&self.pool))
+                .await?
+                .map_err(ApiError::internal)?
+        {
+            return Ok(None);
+        }
+        Ok(read?)
+    }
+
     pub(super) async fn unreference(
         &self,
         tx: &mut WriteTx,
@@ -1533,6 +1589,67 @@ impl Storage {
     }
 
     /// A transaction that sees the database as it is now.
+    /// Puts the bytes of a backup into the store. They stay only if [`Self::reference_backup`] follows.
+    pub(super) async fn put_backup(
+        &self,
+        project: ProjectId,
+        body: impl AsyncRead + Unpin,
+    ) -> ApiResult<String> {
+        Ok(self.put(&project.namespace(), body).await?.to_string())
+    }
+
+    /// The open transaction that keeps the backup `asset`, for the caller to write its row in.
+    pub(super) async fn reference_backup(
+        &self,
+        project: ProjectId,
+        asset: &str,
+    ) -> ApiResult<WriteTx> {
+        let mut tx = self.queue.begin().await?;
+        sqlx::query("INSERT INTO shelter_app_backups (project_id, asset_id) VALUES (?, ?)")
+            .bind(project.as_bytes())
+            .bind(asset)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| written(err, project))?;
+        let id: AssetId = asset.parse().map_err(ApiError::internal)?;
+        let namespace = project.namespace();
+        (self.assets)
+            .reference(&mut tx, &namespace, &id, APP_DATA)
+            .await?;
+        Ok(tx)
+    }
+
+    /// Lets the bytes of the backup `asset` go once `tx` is committed.
+    pub(super) async fn drop_backup(
+        &self,
+        tx: &mut WriteTx,
+        project: ProjectId,
+        asset: &str,
+    ) -> ApiResult<()> {
+        sqlx::query("DELETE FROM shelter_app_backups WHERE project_id = ? AND asset_id = ?")
+            .bind(project.as_bytes())
+            .bind(asset)
+            .execute(&mut **tx)
+            .await?;
+        self.unreference(tx, project, asset, APP_DATA).await
+    }
+
+    /// Lets the backups go whose rows are gone, as after `secrets.key` was lost.
+    pub(super) async fn drop_lost_backups(&self) -> ApiResult<()> {
+        let mut tx = self.queue.begin().await?;
+        let lost: Vec<(Vec<u8>, String)> = sqlx::query_as(
+            "SELECT project_id, asset_id FROM shelter_app_backups
+             WHERE asset_id NOT IN (SELECT asset_id FROM project_app_backups WHERE asset_id IS NOT NULL)",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+        for (project, asset) in lost {
+            self.drop_backup(&mut tx, stored_id(&project)?, &asset)
+                .await?;
+        }
+        Ok(tx.commit().await?)
+    }
+
     pub async fn read_tx(&self) -> ApiResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
         Ok(self.pool.begin().await?)
     }

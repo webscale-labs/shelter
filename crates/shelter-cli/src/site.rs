@@ -15,6 +15,42 @@ use crate::project::project_client;
 use crate::runtime::ask;
 
 #[derive(clap::Subcommand, Clone, Debug)]
+pub(crate) enum DataCommand {
+    /// Show how much the app stores, and its backups
+    Status {
+        /// Emit raw JSON output
+        #[arg(long)]
+        json: bool,
+        #[command(flatten)]
+        remote: RemoteArg,
+    },
+    /// Make a backup now
+    Backup {
+        #[command(flatten)]
+        remote: RemoteArg,
+    },
+    /// Give the app the data of a backup. What it has now becomes a backup, too
+    Restore {
+        /// Backup ID, as `status` shows it
+        backup: String,
+        /// Don't try the app on a copy first
+        #[arg(long)]
+        untried: bool,
+        #[command(flatten)]
+        remote: RemoteArg,
+    },
+    /// Download the files in a backup as `.tar.zst`
+    Download {
+        /// Backup ID, as `status` shows it
+        backup: String,
+        /// A new file, or `-` for standard output
+        file: std::path::PathBuf,
+        #[command(flatten)]
+        remote: RemoteArg,
+    },
+}
+
+#[derive(clap::Subcommand, Clone, Debug)]
 pub(crate) enum SiteCommand {
     /// Show the address of the site and its deployments, and the previews of proposals
     Status {
@@ -28,9 +64,18 @@ pub(crate) enum SiteCommand {
     Rollback {
         /// Deployment ID, as `status` shows it (default: the one before the one that is online)
         deployment: Option<i64>,
+        /// Give the app the data from just before a newer version got it, and not that of today
+        #[arg(long)]
+        data_before: bool,
+        /// Put an app that stores data online without a try on a copy of that
+        #[arg(long)]
+        untried: bool,
         #[command(flatten)]
         remote: RemoteArg,
     },
+    /// Show or change the stored data of the app that is online
+    #[command(subcommand)]
+    Data(DataCommand),
     /// Build the site of trunk again and put it online
     Deploy {
         #[command(flatten)]
@@ -52,6 +97,9 @@ pub(crate) enum SiteCommand {
         /// Number of a proposal, for the app of its preview
         #[arg(long, value_name = "PROPOSAL")]
         preview: Option<i64>,
+        /// End an app that has been storing its data for longer than 10 minutes. What isn't stored yet is lost
+        #[arg(long)]
+        force: bool,
         #[command(flatten)]
         remote: RemoteArg,
     },
@@ -78,10 +126,15 @@ struct Preview {
 
 /// The app that is online.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct App {
     state: Text,
     /// Why it doesn't start.
     reason: Option<Text>,
+    /// What it waits for, or what happens to its data.
+    doing: Option<Text>,
+    /// Since when it has been storing its data, if that takes very long.
+    stores_since: Option<Text>,
 }
 
 impl App {
@@ -91,6 +144,32 @@ impl App {
             state => state,
         }
     }
+}
+
+/// The data of the app of production.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Data {
+    size_mib: Option<i64>,
+    used_bytes: Option<u64>,
+    capacity_bytes: Option<u64>,
+    is_used: bool,
+    is_elsewhere: bool,
+    backups: Vec<Backup>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Backup {
+    id: Text,
+    kind: Text,
+    commit: Option<Text>,
+    created_at: Text,
+    is_stored: bool,
+    error: Option<Text>,
+    tested_at: Option<Text>,
+    test_error: Option<Text>,
+    expires_at: Option<Text>,
 }
 
 #[derive(Deserialize)]
@@ -134,6 +213,9 @@ fn print_production(ui: &mut Ui, site: &Production) -> Result<(), CommandError> 
     }
     if let Some(app) = &site.app {
         writeln!(ui.stdout(), "App: {}", for_stdout(app.state()))?;
+        if let Some(doing) = &app.doing {
+            writeln!(ui.stdout(), "{}", for_stdout(doing))?;
+        }
         if let Some(reason) = &app.reason {
             writeln!(ui.stdout(), "{}", for_stdout(reason))?;
         }
@@ -193,6 +275,46 @@ fn print_online(ui: &Ui, sites: Value) -> Result<(), CommandError> {
     Ok(())
 }
 
+fn print_data(ui: &mut Ui, data: Value) -> Result<(), CommandError> {
+    let data: Data =
+        serde_json::from_value(data).map_err(|err| user_error(format!("invalid answer: {err}")))?;
+    let mib = |bytes: u64| bytes >> 20;
+    let size = match (data.used_bytes, data.capacity_bytes, data.size_mib) {
+        (Some(used), Some(size), _) => format!("{} of {} MiB", mib(used), mib(size)),
+        (_, _, Some(size)) => format!("{size} MiB"),
+        _ => "none".to_owned(),
+    };
+    let unused = match data.size_mib.is_some() && !data.is_used {
+        true => ". The version that is online doesn't use it",
+        false => "",
+    };
+    writeln!(ui.stdout(), "Data: {size}{unused}")?;
+    if !data.is_elsewhere {
+        writeln!(ui.stdout(), "Its backups are on the server's own disk")?;
+    }
+    let rows = data.backups.iter().map(|backup| {
+        let state = match (&backup.expires_at, &backup.error, backup.is_stored) {
+            (Some(at), ..) => format!("goes {}", date(at)),
+            (_, Some(_), _) => "not stored".to_owned(),
+            (_, _, false) => "being stored".to_owned(),
+            _ => match (&backup.tested_at, &backup.test_error) {
+                (Some(_), None) => "tested".to_owned(),
+                (Some(_), Some(_)) => "test failed".to_owned(),
+                _ => "stored".to_owned(),
+            },
+        };
+        [
+            for_stdout(&backup.id).to_string(),
+            for_stdout(&backup.kind).to_string(),
+            state,
+            short(backup.commit.as_deref().unwrap_or_default()).to_owned(),
+            date(&backup.created_at),
+        ]
+    });
+    print_table(ui, ["BACKUP", "KIND", "STATE", "COMMIT", "DATE"], rows)?;
+    Ok(())
+}
+
 fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
@@ -206,7 +328,13 @@ pub(crate) async fn cmd_site(
     | SiteCommand::Rollback { remote, .. }
     | SiteCommand::Deploy { remote }
     | SiteCommand::Log { remote, .. }
-    | SiteCommand::Restart { remote, .. }) = &subcommand;
+    | SiteCommand::Restart { remote, .. }
+    | SiteCommand::Data(
+        DataCommand::Status { remote, .. }
+        | DataCommand::Backup { remote }
+        | DataCommand::Restore { remote, .. }
+        | DataCommand::Download { remote, .. },
+    )) = &subcommand;
     let client = project_client(ui, command, None, remote).await?;
     match subcommand {
         SiteCommand::Status { json, .. } => {
@@ -225,7 +353,12 @@ pub(crate) async fn cmd_site(
                 print_previews(ui, &sites.previews)?;
             }
         }
-        SiteCommand::Rollback { deployment, .. } => {
+        SiteCommand::Rollback {
+            deployment,
+            data_before,
+            untried,
+            ..
+        } => {
             let deployment = match deployment {
                 Some(deployment) => deployment,
                 None => {
@@ -239,7 +372,43 @@ pub(crate) async fn cmd_site(
                         .id
                 }
             };
-            print_online(ui, ask(client.roll_back_site(deployment)).await?)?;
+            let data = if data_before { "before" } else { "keep" };
+            let sites = ask(client.roll_back_site(deployment, data, untried)).await?;
+            print_online(ui, sites)?;
+        }
+        SiteCommand::Data(DataCommand::Status { json, .. }) => {
+            let data = ask(client.app_data()).await?;
+            match json {
+                true => print_json(ui, &data)?,
+                false => print_data(ui, data)?,
+            }
+        }
+        SiteCommand::Data(DataCommand::Backup { .. }) => {
+            print_data(ui, ask(client.back_up_app_data()).await?)?;
+        }
+        SiteCommand::Data(DataCommand::Restore {
+            backup, untried, ..
+        }) => {
+            ask(client.restore_app_data(&backup, untried)).await?;
+            writeln!(
+                ui.status(),
+                "The app has the data of that backup. What it had is a backup now, too"
+            )?;
+        }
+        SiteCommand::Data(DataCommand::Download { backup, file, .. }) => {
+            if file.as_os_str() == "-" {
+                let mut out = std::io::stdout();
+                return ask(client.download_app_data(&backup, &mut out)).await;
+            }
+            let shown = file.display().to_string();
+            // Nothing of what someone has goes, and nothing half stays.
+            let mut out = std::fs::File::create_new(&file)
+                .map_err(|error| user_error(format!("Can't create {shown}: {error}")))?;
+            if let Err(error) = ask(client.download_app_data(&backup, &mut out)).await {
+                let _ = std::fs::remove_file(&file);
+                return Err(error);
+            }
+            writeln!(ui.status(), "Wrote the files to {}", for_stdout(&shown))?;
         }
         SiteCommand::Deploy { .. } => {
             ask(client.deploy_site()).await?;
@@ -262,9 +431,31 @@ pub(crate) async fn cmd_site(
             }
             write!(ui.stdout(), "{}", for_stdout(&log))?;
         }
-        SiteCommand::Restart { preview, .. } => {
-            ask(client.restart_app(preview)).await?;
+        SiteCommand::Restart { preview, force, .. } => {
+            let sites = ask(client.restart_app(preview, force)).await?;
+            if force {
+                writeln!(
+                    ui.status(),
+                    "The app ends now. What it had not stored yet is lost"
+                )?;
+                return Ok(());
+            }
             writeln!(ui.status(), "The app starts again with its next visitor")?;
+            let sites: Sites = serde_json::from_value(sites)
+                .map_err(|err| user_error(format!("invalid answer: {err}")))?;
+            let app = match preview {
+                None => sites.production.and_then(|site| site.app),
+                Some(number) => (sites.previews.into_iter())
+                    .find(|site| site.number == number)
+                    .and_then(|site| site.app),
+            };
+            if app.is_some_and(|app| app.stores_since.is_some()) {
+                writeln!(
+                    ui.status(),
+                    "Before that, it still has to store its data, which has taken longer than 10 minutes. With \
+                     --force, it ends now, and what isn't stored yet is lost"
+                )?;
+            }
         }
     }
     Ok(())

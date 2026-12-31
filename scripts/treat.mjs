@@ -48,6 +48,7 @@ const SERVER_OPTIONS = {
   "--site-domain": "SHELTER_SITE_DOMAIN",
   "--apps-memory-mib": "SHELTER_APPS_MEMORY_MIB",
   "--apps-network": "SHELTER_APPS_NETWORK",
+  "--apps-data-mib": "SHELTER_APPS_DATA_MIB",
 };
 
 /** The one that is on or off, and takes no value. */

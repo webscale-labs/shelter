@@ -1244,10 +1244,63 @@ impl Client {
     }
 
     /// Puts an older deployment online (`POST …/sites/rollback`).
-    pub async fn roll_back_site(&self, deployment: i64) -> anyhow::Result<Value> {
-        let body = serde_json::json!({ "deployment": deployment });
-        self.rest_json(Method::POST, &self.rest_url("sites/rollback"), &body)
+    pub async fn roll_back_site(
+        &self,
+        deployment: i64,
+        data: &str,
+        untried: bool,
+    ) -> anyhow::Result<Value> {
+        let body =
+            serde_json::json!({ "deployment": deployment, "data": data, "untried": untried });
+        // An app with data is tried on a copy before.
+        self.rest_slow(&self.rest_url("sites/rollback"), &body, VM_TIMEOUT)
             .await
+    }
+
+    /// The data of the app of production, and its backups (`GET …/sites/data`).
+    pub async fn app_data(&self) -> anyhow::Result<Value> {
+        self.rest_get(&self.rest_url("sites/data")).await
+    }
+
+    /// Makes a backup of the data of the app now (`POST …/sites/backup`).
+    pub async fn back_up_app_data(&self) -> anyhow::Result<Value> {
+        let url = self.rest_url("sites/backup");
+        self.rest_slow(&url, &serde_json::json!({}), VM_TIMEOUT)
+            .await
+    }
+
+    /// Gives the app the data of a backup (`POST …/sites/restore`).
+    pub async fn restore_app_data(&self, backup: &str, untried: bool) -> anyhow::Result<Value> {
+        let body = serde_json::json!({ "backup": backup, "untried": untried });
+        self.rest_slow(&self.rest_url("sites/restore"), &body, VM_TIMEOUT)
+            .await
+    }
+
+    /// Writes the files of a backup to `out` as `.tar.zst` (`GET …/sites/backups/{id}/files`).
+    pub async fn download_app_data(
+        &self,
+        backup: &str,
+        out: &mut (impl std::io::Write + Send),
+    ) -> anyhow::Result<()> {
+        self.download_within(VM_TIMEOUT, backup, out).await
+    }
+
+    /// The same, if the server says nothing for no longer than `silence`.
+    async fn download_within(
+        &self,
+        silence: Duration,
+        backup: &str,
+        out: &mut (impl std::io::Write + Send),
+    ) -> anyhow::Result<()> {
+        let url = with_segments(&self.rest_url("sites/backups"), [backup, "files"])?;
+        // No limit for all of it: a large one takes long.
+        let http = client_builder().read_timeout(silence).build()?;
+        let request = self.authorize(http.get(&url));
+        let mut files = self.send(request, &url).await?;
+        while let Some(piece) = files.chunk().await.context("the download broke off")? {
+            out.write_all(&piece).context("failed to write the files")?;
+        }
+        Ok(())
     }
 
     /// Puts the site of trunk online, or starts to build it (`POST …/sites/deploy`).
@@ -1274,12 +1327,15 @@ impl Client {
     }
 
     /// Stops the app of production or of the preview of a proposal, so that its next visitor starts it
-    /// (`POST …/sites/restart`).
-    pub async fn restart_app(&self, preview: Option<i64>) -> anyhow::Result<Value> {
-        let body = match preview {
-            Some(number) => serde_json::json!({ "proposal": number }),
-            None => serde_json::json!({}),
-        };
+    /// (`POST …/sites/restart`). With `force`, ends one that has been storing its data for very long.
+    pub async fn restart_app(&self, preview: Option<i64>, force: bool) -> anyhow::Result<Value> {
+        let mut body = serde_json::Map::new();
+        if let Some(number) = preview {
+            body.insert("proposal".into(), number.into());
+        }
+        if force {
+            body.insert("force".into(), true.into());
+        }
         self.rest_json(Method::POST, &self.rest_url("sites/restart"), &body)
             .await
     }
@@ -1485,6 +1541,40 @@ fn not_found_error(url: &str, unsupported: Option<(String, Vec<u32>)>) -> anyhow
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A large backup may take as long as it needs while it comes.
+    #[tokio::test]
+    async fn a_download_ends_only_after_silence() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for pieces in [10, 5] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = stream.read(&mut [0; 4096]).await.unwrap();
+                let head = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n";
+                stream.write_all(head.as_bytes()).await.unwrap();
+                for _ in 0..pieces {
+                    stream.write_all(b"x").await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+        let client = Client::new(&server, "alice/project").unwrap();
+        let silence = Duration::from_millis(600);
+        let mut files = Vec::new();
+        client
+            .download_within(silence, "abak_1", &mut files)
+            .await
+            .unwrap();
+        assert_eq!(files, b"xxxxxxxxxx");
+        let client = Client::new(&server, "alice/project").unwrap();
+        let stuck = client.download_within(silence, "abak_1", &mut files);
+        let stuck = tokio::time::timeout(Duration::from_secs(3), stuck).await;
+        stuck.unwrap().unwrap_err();
+    }
 
     #[test]
     fn splits_project_urls() {

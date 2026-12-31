@@ -39,7 +39,7 @@ use crate::server::proposals::dto::{
 };
 use crate::server::query::{column, scalar, statement};
 use crate::server::secrets::{self, AccessChange, Subject};
-use crate::server::site_apps;
+use crate::server::site_apps::{self, Apps};
 use crate::server::sites::{
     self, Address, ClosingInputs, HostingSettings, NO_ROOM, OPEN, ProjectSites, SiteApp,
     SiteDeploymentState, closed_input, closes, maintained, no_site,
@@ -376,7 +376,10 @@ pub(crate) async fn of_proposal(
             if may_open {
                 let (deployment, commit) = (row.id, &row.commit_id);
                 let app = match row.is_app {
-                    true => sites::site_app(state, viewer, &project.id, deployment, commit).await?,
+                    true => {
+                        sites::site_app(state, viewer, &project.id, deployment, commit, false)
+                            .await?
+                    }
                     false => None,
                 };
                 preview.online = Some(OnlinePreview {
@@ -653,7 +656,8 @@ pub(crate) async fn publish(
     let waiting = waiting.ok_or_else(no_longer_waits)?;
     waiting.check()?;
     let network = site_apps::has_network(state.apps.as_ref());
-    sites::check_secrets(&txn, &project.id, waiting.app.as_deref(), network).await?;
+    let disks = state.apps.as_ref().and_then(Apps::disks);
+    sites::check_app(&txn, &project.id, waiting.app.as_deref(), network, disks).await?;
     let (private, open) = (&waiting.private_inputs, &waiting.open_inputs);
     let closing = ClosingInputs::of(&txn, Some(user), &project.id, private, open).await?;
     if closing.hidden {

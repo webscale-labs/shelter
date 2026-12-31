@@ -1,16 +1,20 @@
 //! Apps without virtual machines.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{Read as _, Write as _};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
+use anyhow::Context as _;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use sea_orm::DatabaseConnection;
-use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, Provided, Refused, TokenUse};
+use shelter_effects::app::{App, AppEnd, AppOutput, AppVm, DataUsage, Provided, Refused, TokenUse};
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::Instant;
 
 use crate::AppState;
@@ -42,6 +46,16 @@ pub(crate) struct Behaviour {
     pub deaf: bool,
     /// How long the program takes to stop.
     pub stop: Duration,
+    /// How long a disk takes until it is formatted.
+    pub formats: Duration,
+    /// That fails.
+    pub unformatted: bool,
+    /// It never lets go of its data, so what it wrote last may be lost.
+    pub clings: bool,
+    /// Its data takes too long to copy.
+    pub uncopied: bool,
+    /// How many bytes of its disk it uses, if not only those of its text.
+    pub used: Option<u64>,
 }
 
 /// Who is online.
@@ -86,6 +100,10 @@ pub(crate) struct Machines {
     most: AtomicUsize,
     most_booting: AtomicUsize,
     made: AtomicUsize,
+    /// The disks that they have.
+    disks: Mutex<HashSet<PathBuf>>,
+    /// Two of them had the same disk at once.
+    shared: AtomicBool,
 }
 
 impl Machines {
@@ -102,23 +120,33 @@ impl Machines {
         self.most.load(Ordering::SeqCst)
     }
 
+    /// Whether two of them ever had the same disk at once.
+    pub fn shared_a_disk(&self) -> bool {
+        self.shared.load(Ordering::SeqCst)
+    }
+
     pub fn most_booting(&self) -> usize {
         self.most_booting.load(Ordering::SeqCst)
     }
 }
 
 /// One of the [`Machines`], until it is dropped.
-struct Machine(Arc<Machines>, usize);
+struct Machine(Arc<Machines>, usize, Option<PathBuf>);
 
 impl Machine {
-    fn new(machines: &Arc<Machines>, package: &str) -> Self {
+    fn new(machines: &Arc<Machines>, package: &str, disk: Option<PathBuf>) -> Self {
+        if let Some(disk) = &disk
+            && !machines.disks.lock().insert(disk.clone())
+        {
+            machines.shared.store(true, Ordering::SeqCst);
+        }
         let id = machines.made.fetch_add(1, Ordering::SeqCst);
         let mut all = machines.all.lock();
         all.insert(id, (package.to_owned(), true));
         machines.most.fetch_max(all.len(), Ordering::SeqCst);
         let booting = all.values().filter(|(_, boots)| *boots).count();
         machines.most_booting.fetch_max(booting, Ordering::SeqCst);
-        Self(machines.clone(), id)
+        Self(machines.clone(), id, disk)
     }
 
     fn booted(&self) {
@@ -129,6 +157,9 @@ impl Machine {
 impl Drop for Machine {
     fn drop(&mut self) {
         self.0.all.lock().remove(&self.1);
+        if let Some(disk) = &self.2 {
+            self.0.disks.lock().remove(disk);
+        }
     }
 }
 
@@ -207,7 +238,11 @@ impl Host for FakeApps {
         provided: &Provided,
     ) -> anyhow::Result<Arc<dyn AppVm>> {
         let behaviour = self.behaviour.lock().clone();
-        let machine = Machine::new(&self.machines, package);
+        let machine = Machine::new(
+            &self.machines,
+            package,
+            provided.disk.as_ref().map(|disk| disk.path.clone()),
+        );
         (self.begun.lock()).push((package.to_owned(), Instant::now()));
         tokio::time::sleep(behaviour.boot).await;
         machine.booted();
@@ -228,20 +263,40 @@ impl Host for FakeApps {
             package: package.to_owned(),
             app: app.clone(),
             provided: provided.clone(),
-            tried: matches!(closure, Closure::Sent(_)),
+            tried: matches!(closure, Closure::Sent(_)) || provided.trial,
             print,
             output: tokio::sync::Mutex::new(output),
             ended: watch::Sender::new(behaviour.ends.clone()),
             started: Instant::now(),
             is_stopping: AtomicBool::new(false),
+            given_up: Notify::new(),
             failures: self.failures.clone(),
             behaviour,
             machine: Mutex::new(Some(machine)),
             clients: Mutex::default(),
             uses: Mutex::default(),
+            data: provided.disk.as_ref().map(|disk| read_disk(&disk.path)),
+            copies: AtomicUsize::new(0),
         });
         self.vms.lock().push(vm.clone());
         Ok(Arc::new(Running(vm)))
+    }
+
+    async fn format(&self, disk: &Path) -> anyhow::Result<()> {
+        let behaviour = self.behaviour.lock().clone();
+        tokio::time::sleep(behaviour.formats).await;
+        anyhow::ensure!(!behaviour.unformatted, "no machine");
+        anyhow::ensure!(read_disk(disk).is_empty(), "the disk isn't new");
+        write_disk(disk, "empty");
+        Ok(())
+    }
+
+    async fn archive(&self, disk: &Path, out: mpsc::Sender<Vec<u8>>) -> anyhow::Result<()> {
+        let _machine = Machine::new(&self.machines, "archive", Some(disk.to_owned()));
+        let boot = self.behaviour.lock().boot;
+        tokio::time::sleep(boot).await;
+        out.send(read_disk(disk).into_bytes()).await?;
+        Ok(())
     }
 
     async fn online(&self, running: &[(i64, Option<Stamp>)]) -> anyhow::Result<HashSet<i64>> {
@@ -289,7 +344,7 @@ pub(crate) struct FakeVm {
     pub app: App,
     /// What its program got.
     pub provided: Provided,
-    /// It is one that isn't stored yet.
+    /// It is one that isn't stored yet, or only tried.
     pub tried: bool,
     print: mpsc::UnboundedSender<AppOutput>,
     output: tokio::sync::Mutex<mpsc::UnboundedReceiver<AppOutput>>,
@@ -297,15 +352,44 @@ pub(crate) struct FakeVm {
     behaviour: Behaviour,
     started: Instant,
     is_stopping: AtomicBool,
+    given_up: Notify,
     failures: Failures,
     machine: Mutex<Option<Machine>>,
     /// The ends of the connections that the program has.
     pub clients: Mutex<Vec<UnixStream>>,
     /// What it used of its HTTP secrets.
     pub uses: Mutex<Vec<TokenUse>>,
+    /// What was on its disk when it started.
+    pub data: Option<String>,
+    /// How often someone copied that, or tried to.
+    pub copies: AtomicUsize,
+}
+
+/// The text at the start of the disk `path`. A new one has none, and one that was formatted has `empty`.
+pub(crate) fn read_disk(path: &Path) -> String {
+    let mut text = Vec::new();
+    let file = File::open(path).unwrap();
+    file.take(64).read_to_end(&mut text).unwrap();
+    let end = text
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(text.len());
+    String::from_utf8(text[..end].to_vec()).unwrap()
+}
+
+pub(crate) fn write_disk(path: &Path, text: &str) {
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.resize(64, 0);
+    let mut file = File::options().write(true).open(path).unwrap();
+    file.write_all(&bytes).unwrap();
 }
 
 impl FakeVm {
+    /// Its program replaces what is on its disk.
+    pub fn store(&self, text: &str) {
+        write_disk(&self.provided.disk.as_ref().unwrap().path, text);
+    }
+
     pub fn print(&self, text: &str) {
         self.print.send(AppOutput::Text(text.into())).unwrap();
     }
@@ -382,16 +466,40 @@ impl AppVm for Running {
         }
     }
 
-    async fn stop(&self) {
+    async fn stop(&self) -> bool {
         self.0.is_stopping.store(true, Ordering::SeqCst);
+        let mut is_stored = !self.0.behaviour.clings;
         if self.0.ended.borrow().is_none() {
-            tokio::time::sleep(self.0.behaviour.stop).await;
+            tokio::select! {
+                () = tokio::time::sleep(self.0.behaviour.stop) => {}
+                () = self.0.given_up.notified() => is_stored = false,
+            }
             self.0.end(AppEnd::Exited(0));
         }
         self.0.go();
+        is_stored
+    }
+
+    fn give_up(&self) {
+        self.0.given_up.notify_one();
     }
 
     async fn uses(&self) -> Vec<TokenUse> {
         self.0.uses.lock().clone()
+    }
+
+    async fn copy_data(&self, to: &Path) -> anyhow::Result<()> {
+        self.0.copies.fetch_add(1, Ordering::SeqCst);
+        anyhow::ensure!(!self.0.behaviour.uncopied, "copying the data took too long");
+        let disk = self.0.provided.disk.as_ref().context("it has no data")?;
+        crate::server::app_data::copy_disk(&File::open(&disk.path)?, to)
+    }
+
+    async fn data_usage(&self) -> anyhow::Result<DataUsage> {
+        let disk = self.0.provided.disk.as_ref().context("it has no data")?;
+        Ok(DataUsage {
+            used: (self.0.behaviour.used).unwrap_or(read_disk(&disk.path).len() as u64),
+            size: disk.path.metadata()?.len(),
+        })
     }
 }

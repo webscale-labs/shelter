@@ -218,18 +218,21 @@ git -c gpg.ssh.allowedSignersFile=shelter-signers verify-commit <commit>
 ### Project secrets key
 
 Project secrets and the SSH CA keys of projects are encrypted in the database with
-the key in `secrets.key` in the data directory, created on the first start. **Back
-the file up with the database**, but apart from it: whoever has both can read every
+the key in `secrets.key` in the data directory, created on the first start. So are the
+keys of the backups of apps' data. **Back
+the file up with the database**, but apart from it (see [Backups](#backups)): whoever has both can read every
 secret. Restore both together, as one is of no use without the other.
 
 If the database has encrypted rows and the file is missing, or has another key, the
 server doesn't start. It never creates a new key then, which could not read what is
-there. If the key is lost for good, the secrets are too. With the server stopped,
+there. If the key is lost for good, the secrets are too, and so are the backups of
+apps' data, but not the data itself. With the server stopped,
 delete the rows, then start it again and let each project enter its secrets anew:
 
 ```sh
 sqlite3 /path/to/data/shelter.db \
-  'DELETE FROM project_secrets; DELETE FROM project_app_secrets; DELETE FROM project_ssh_ca_keys;'
+  'DELETE FROM project_secrets; DELETE FROM project_app_secrets; DELETE FROM project_ssh_ca_keys;
+   DELETE FROM project_app_backups;'
 ```
 
 Projects then get a new SSH CA key, which their deploy targets have to trust.
@@ -727,8 +730,7 @@ machines together. Keep these in mind:
 
 * Don't set `DelegateSubgroup=`. The server then starts in a cgroup without
   controllers, and the virtual machines get no limits.
-* Set `KillMode=mixed`, as [below](#running-under-systemd): with the default, a
-  stop kills the virtual machines at once.
+* Set `KillMode=mixed`, as [below](#running-under-systemd).
 * Leave `OOMPolicy=` at its default. With `OOMPolicy=stop`, one virtual machine that runs out of memory stops the
   whole unit; with `Delegate=yes` the default is `continue`.
 * Give the server a unit or scope of its own. `self` moves everything in the
@@ -769,10 +771,12 @@ per project ID:
 | `scip-indices/` | Indices for go to definition | The 64 newest indexed commits and 2 GiB of each project |
 | `runner-uploads/` | What remote runners sent for jobs that still run | Until the job ends |
 | `nix-cache-keys/` | The key that signs the project's [binary cache](#project-binary-caches). Back it up | None |
+| `app-data/` | The [data of apps](#stored-data), and copies of it that wait to be stored | `--apps-data-mib`, and the copies |
 
 They go when their project is deleted. A server that starts removes those of
 projects that no longer exist, such as when a job of a deleted project wrote
-them last.
+them last. Not so in `app-data/`: a file there that the database doesn't know may be
+the newest data, if an older database came back. The log names it, and it goes after 7 days.
 
 A `build-cache/` there is from an older version. A server that starts deletes it, so
 the first jobs after the update take longer.
@@ -1595,6 +1599,7 @@ Apps are off until you say how much memory they may take:
 | --- | --- | --- |
 | `--apps-memory-mib` | `SHELTER_APPS_MEMORY_MIB` | `6144`, for 8 apps at once |
 | `--apps-network` | `SHELTER_APPS_NETWORK` | `true`, only if apps may [reach hosts](#the-network-of-apps) |
+| `--apps-data-mib` | `SHELTER_APPS_DATA_MIB` | `16384`, only if apps may [store data](#stored-data): for 12 apps in production, and previews |
 
 The first one needs [hosting](#the-three-options), `--ci-vmm`, `--ci-image`, and a [cgroup](#cgroups) (`--ci-cgroup`),
 which limits the memory of each app. The smallest value is 768, for one app.
@@ -1620,11 +1625,12 @@ port = 8080                           # where it listens, from 1024 to 65535
 health = "/healthz"                   # a path that answers 200 to 399 once the program is ready
 secrets = ["SESSION_KEY"]             # the secrets that it needs, at most 16
 hosts = ["db.example.com:5432"]       # the hosts that it needs, at most 16. Needs `--apps-network`
+data = true                           # it keeps what it writes to `/data`. Needs `--apps-data-mib`
 ```
 
 * The program gets the port as `PORT`. It has to listen on `127.0.0.1` or on all addresses.
 * It runs as a user without rights in the folder `/home/agent`, where it can write. **What it writes is gone
-  when it stops.** Without `--apps-network` it has no network.
+  when it stops**, except in `/data` with [`data = true`](#stored-data). Without `--apps-network` it has no network.
 * For production, the server starts a new app once before it goes online. If it doesn't start, the old one
   stays, and the Flake page shows why. This can add up to two minutes to the checks of trunk. If no place
   is free within 30 seconds, the new app goes online without this test.
@@ -1717,6 +1723,95 @@ other, and the secrets of effects are separate, also if they have the same name.
 * The audit log says who allowed or removed a host, with or without private addresses, and who allowed it for which
   preview.
 
+#### Stored data
+
+With `data = true`, the program finds a folder `/data` that is still there after a stop, a restart and a deploy: 1 GiB
+for production, and an empty 256 MiB for each commit of a preview, which can be deleted when others need the room.
+Nobody else can write to it, and only one version runs with the data of production at a time. When an app stops, also
+with the server, all that it wrote is stored. A crash of the server ends it as a power cut does. A program that
+confirms what it stores only after `fsync` loses nothing that it confirmed. PostgreSQL does that, and SQLite in its WAL
+mode with `synchronous = FULL`.
+
+```toml
+[app]
+command = ["bin/start"]
+data = true
+```
+
+`bin/start` is a script of the package. SQLite needs only a path in `/data`. Use its WAL mode with `synchronous = FULL`:
+in its default mode, a power cut can take back the commit that it confirmed last. PostgreSQL runs beside the program, as the
+same user:
+
+```sh
+#!/bin/sh
+set -e
+export PGDATA=/data/postgres PGHOST=/tmp
+if [ ! -e "$PGDATA" ]; then   # also if the first start was cut off
+  rm -rf "$PGDATA.new"
+  initdb --pgdata="$PGDATA.new" --auth=trust --no-instructions
+  mv "$PGDATA.new" "$PGDATA"
+fi
+rm -f "$PGDATA/postmaster.pid"   # of a crash. Nobody else has this disk
+pg_ctl start --wait --log=/tmp/postgres.log --options="-k /tmp -c listen_addresses="
+trap 'kill $app; wait $app || true; pg_ctl stop --mode=fast; exit' TERM
+web & app=$!
+wait $app
+```
+
+Change tables in steps that the older version can live with: add a column first, and remove the old one only with a
+later version. Then a rollback with the data of today works.
+
+* **Each version is tried on a copy of the data** before it goes online or a rollback, for up to 90 seconds. So a
+  change of the data that fails leaves the old version and its data alone. The program has `SHELTER_TRY=1` then, and
+  no network, or it could send twice what waits in its data. `try_network = true` gives it the hosts of production
+  also then, for an app that doesn't start without them. **What it sends from the copy is really sent**, also in the
+  weekly test below.
+* **What the old version stores during the try stays.** The new version starts with the data of that moment, not with
+  the copy, so it changes the data a second time.
+* **Backups.** The server makes one of each app that changed, every 6 hours, and before another version gets the data.
+  They are encrypted with `secrets.key` and go where Shelter stores its packs. Before another version starts, the
+  backup is a copy on the server's own disk, **beside the data**, and is stored after that. If it can't be stored, the
+  version after that one doesn't start.
+* **How many stay:** of those by time, the newest 4, one for each of the last 7 days and one for each of the last 4 weeks.
+  Of those before another version and by hand, 5 each. If all of them take more than four times the size of the data,
+  the oldest go first, but never the newest 2. What a restore or a rollback replaced has room of its own: for 7 days, the
+  newest 5 stay, and the first of each day.
+* Once a week, the server starts the app on its newest backup, without its visitors, to see that it works. The settings
+  show the result.
+* **Go back.** **Roll back** on the Flake page asks which data the older version gets: that of today, or that from just
+  before a newer version got it. If that backup is gone, the page doesn't offer it, and nothing picks an older one.
+* **Restore, download, delete.** The settings, section **Hosting**, show under **Data of the app** how much there is and
+  all backups. A maintainer can restore one, download its files as `.tar.zst`, or make one now. What a restore replaces
+  becomes a backup, too. Visitors wait while the data is switched.
+* **Delete data** stops the app and makes a last backup. The app starts empty with its next visitor. All backups go after
+  7 days, unless someone restores one before.
+* A push never deletes data: if the next version stores none, or production is switched off, it stays until someone
+  deletes it or the project.
+* A server admin can give an app more than 1 GiB there, up to 64 GiB, as far as `--apps-data-mib` allows. At 90 %, the
+  log of the app and the settings say so. Once the disk is full, the program gets an error.
+* The audit log of the project says who backed up, restored, downloaded, deleted or enlarged the data.
+* **An app that stops writes all of its data first**, however long a slow disk takes. Until then, visitors see "Starting…",
+  its log says that the data is still being written, and nobody else gets the data: a restore, a rollback or a deletion
+  waits for 90 seconds and then asks to try again. Only a machine that says nothing for a minute is ended without that.
+* **If that takes longer than 10 minutes**, the log of the server names the project, and again each hour. The disk of the
+  server may be slow, or broken. A maintainer can then end the app with **Restart** on the Flake page, in the settings, or
+  with `shl site restart --force`. **What it has not stored yet is lost**, and the audit log says who did that. The next
+  start checks the data as after a power cut.
+* With much data, a new version starts later: its backup is made first, which took about 4 seconds for each
+  GiB on an SSD, and the app is offline meanwhile. The page says so. If the data can't be copied within 30 seconds
+  while the app runs, a deploy stops it for that.
+
+[`shl site data`](cli.md#sites) does the same, but for deleting and the size.
+
+For the disk, plan `--apps-data-mib`, two copies of the largest data, and the backups if they are stored on this
+server. Below 1 GiB of free space, apps with data stop.
+
+The data is in `app-data/` in the data directory, also with S3 storage. It can have a file system of its own, which has
+to be a local one: ext4, XFS, Btrfs or ZFS, not NFS. If it isn't mounted, the server starts, but no app with data does.
+
+> **Backups on this server die with its disk.** With S3 storage, those since your last copy of `shelter.db` are lost
+> too, as only the database knows where they are and how to read them. See [Backups](#backups).
+
 #### The network of apps
 
 `--apps-network` lets the apps of all projects reach the hosts that their settings allow, and nothing else. The
@@ -1790,7 +1885,7 @@ SQL Server and PgBouncer weren't tried. A client that asks DNS itself finds no n
 | --- | --- |
 | Someone opens its address | It starts, which takes a second or a few. A browser shows "Starting…" if it takes longer |
 | Nobody uses it for 15 minutes | It stops. An open but silent connection is no use |
-| A deploy, a rollback, a closed proposal, hosting switched off | The old one stops within 20 seconds. The new one starts with its next visitor |
+| A deploy, a rollback, a closed proposal, hosting switched off | The old one stops within 20 seconds. One with data stops once that is on the disk, which takes longer if the disk is slow. The new one starts with its next visitor, but not before that |
 | One of its secrets or hosts is saved or removed, or its preview may have none any more | The same |
 | It ends by itself, or doesn't start in 90 seconds | It starts again with the next visitor after 2 seconds, then 4, and so on up to 5 minutes |
 | All places are taken | The app that nobody used for longest makes room, previews first. A preview never stops a production app |
@@ -1799,7 +1894,8 @@ SQL Server and PgBouncer weren't tried. A client that asks DNS itself finds no n
 **Log.** The Flake page and the proposal have a button **Log** with what the program printed last, and the card
 **Site** says what the app does. So does [`shl site`](cli.md#sites). Only people with a role in the project see the
 log, as it can hold what visitors sent. If a new app doesn't start, the end of its log is below the reason, for the
-same people. Maintainers can press **Restart**, which also ends a pause.
+same people. Maintainers can press **Restart**, which also ends a pause, and an app that
+[never gets done](#stored-data) with its data.
 
 | What | Limit |
 | --- | --- |
@@ -1866,6 +1962,10 @@ Go from the inside to the outside. Each step needs the ones before it.
 | "Blocked: … is not allowed." in the log of an app | The program asked for a host that `shelter.toml` doesn't name or the settings don't allow. |
 | "The app doesn't start. Try again later." | Its log says why: button **Log** on the Flake page, or `shl site log`. |
 | "All places for apps are taken." | All apps that run are in use. Raise `--apps-memory-mib` if the machine has the memory. A preview also says this if production apps hold the places, or if two previews of its project are in use. |
+| "The data of the app is missing on this server. Restore a backup." | The app never starts empty by itself. A maintainer restores a backup in the settings, or you do it [for all apps](#after-a-loss). |
+| "The data of apps is not on this server at the moment." | `app-data/` has no `store-id`, or that of another database. Is its file system mounted? If it is gone for good, see [After a loss](#after-a-loss). |
+| "The disk of this server is full." | Less than 1 GiB is free for `app-data/`. |
+| An app fails once with a text about its data after a crash of the machine | The disk of the server lost something that it had confirmed. The next start goes on without what was lost. If that isn't enough, restore a backup. |
 | "Shelter could not start the app." | That is the server's fault. Its own log has the details. |
 | `421` on every site | The proxy sends the hosting domains to the port of `--listen`. Send them to that of `--sites-listen`. |
 | A custom domain shows Shelter | The same, for this domain. |
@@ -1958,21 +2058,28 @@ At SIGTERM or SIGINT, the server starts no other CI job. An effect whose inputs
 it still builds or whose virtual machine still boots goes back to the queue.
 While effects run on its own runner, it waits for them and goes on answering, so
 that remote runners keep their jobs. The import of an effect's closure, which
-takes up to 5 minutes, is part of that. Then it closes its port, and requests
-and builds have up to 20 seconds to end. All of this takes at most
-`--shutdown-secs` (default 30); what still runs is cut off. A second signal ends
-the server at once.
+takes up to 5 minutes, is part of that. Then it closes its port, and requests,
+builds and apps have up to 20 seconds to end. All of this takes at most
+`--shutdown-secs` (default 30); what still runs is cut off. If an effect takes too
+long, the port closes 20 seconds before that time is over, or after half of it if it
+is shorter, and the effect goes on until the end.
+
+Apps that [store data](#stored-data) may use all of that time to write it. If an
+effect still runs 90 seconds before the end, or after half of the time if it is
+shorter, they end then, before the port closes. A second signal ends the server at once.
 
 | Cut off | What happens |
 | --- | --- |
 | A build or check on the server's own runner | It runs again after the start, once |
 | An effect on the server's own runner, such as a deployment | It ends with an error and doesn't run again by itself: it may have changed something |
-| An app | Its requests end. It starts again with its next visitor |
+| An app | Its requests end. It starts again with its next visitor. An app needs up to 8 seconds to end, and then the time to write its data, which is long only on a slow disk. Only what a program wrote without `fsync` can be lost if it is cut off, and the log of the server names it |
 | A job on a remote runner | Nothing, if the server answers again within about half a minute after it closed its port |
 | A push, clone or other request | The client gets an error. A push is accepted as a whole or not at all |
 
 Raise the limit if the server itself runs long deployments, or give them to a
-[remote runner](#remote-runners).
+[remote runner](#remote-runners). Raise it also if the log names apps that were cut
+off. A restore, a rollback or a deletion of data that is cut off is done as a whole or
+not at all, and the log names its project.
 
 ### Running under systemd
 
@@ -2010,8 +2117,9 @@ Restart=on-failure
 WantedBy=multi-user.target
 ```
 
-* `KillMode=mixed` sends SIGTERM to the server alone. With the default, the
-  virtual machines get it too, so a deployment is cut off at once.
+* `KillMode=mixed` sends SIGTERM to the server alone, which then ends what it
+  started. It matters if `ExecStart=` is `npm start`: with the default, the server
+  gets two signals, and the second ends it at once.
 * `LimitNOFILE=` is the number of files and connections that the server may have
   open. Hosting with apps can need about 4,000, and with `--apps-network` another
   512 for each app that runs. The server warns at its start if
@@ -2019,13 +2127,89 @@ WantedBy=multi-user.target
 * `TimeoutStopSec=` must be a few seconds longer than `--shutdown-secs`. Its
   default is 90 seconds.
 * The server does not read the checkout's `.env`; only `npm start` does.
-* `npm start` as `ExecStart=` also needs `KillMode=mixed`: with the default, the
-  server gets two signals, and the second ends it at once.
 
 The server binds its port before it touches any job, and starts its background
 work last, so a start that fails leaves waiting jobs alone. It also refuses to
 start beside files that belong to another database: see
 [storage.md](storage.md#the-store-id).
+
+## Backups
+
+Shelter makes backups of the [data of apps](#stored-data) only. **Everything else you have to copy yourself**, best every
+day, and to another machine:
+
+| In the data directory | Copy it? |
+| --- | --- |
+| `shelter.db` | Yes. Only with the command below: a plain copy of a file in use may be broken |
+| `assets/` | Yes. It has the packs, and the backups of apps. With S3 storage it is in the bucket: switch versioning on there |
+| `commit-signing.key`, `auth.key`, `nix-cache-keys/`, `effect-state/` | Yes |
+| `secrets.key` | Yes, once, and **apart from the rest**. Without it, nobody can read the secrets or a backup of an app |
+| `app-data/` | No. A copy of a disk in use may be useless. The backups of apps are in `assets/` |
+| `playpen/` and all others | No, they fill again |
+
+The server may go on running. Copy `assets/` twice, before and after the database, without deleting anything between
+the two. Run this as the user of the server, or as root:
+
+```sh
+set -e
+umask 077
+cd /path/to/data
+to=/mnt/backup/$(date +%F)
+mkdir "$to"
+copy() {   # what is there. 24: a file went meanwhile
+  for name in "$@"; do
+    [ ! -e "$name" ] || rsync -a --exclude=/assets/tmp "$name" "$to/" || [ $? = 24 ]
+  done
+}
+copy assets
+sqlite3 shelter.db "VACUUM INTO '$to/shelter.db'"
+copy assets store-id commit-signing.key auth.key nix-cache-keys effect-state
+```
+
+The second pass has to end within 10 minutes, as the server deletes packs that it merged after that. A snapshot of the
+whole file system at one instant is as good, and has `app-data/` too. With S3 storage, there is no `assets/`, and with
+`SHELTER_AUTH_KEY` no `auth.key`: keep a copy of your settings, which have it.
+
+**What a loss of the disk costs is everything since the last copy of `shelter.db`, also with S3 storage.** A stored file
+that is newer than the database is deleted at the next start.
+
+### After a loss
+
+1. Put the copy and `secrets.key` into an empty data directory, and give all of it to the user of the server
+   (`chown -R shelter: /path/to/data`).
+2. **With S3 storage, bring back what the server deleted from the bucket since the copy**, such as small packs that it
+   merged. The database of the copy still needs them. That works only with versioning. This removes the marks of all
+   deletions since then, with the AWS CLI and jq:
+
+   ```sh
+   since=2027-01-05T03:00   # when the copy began, in UTC
+   aws s3api list-object-versions --bucket BUCKET --output json |
+     jq -r --arg since "$since" '.DeleteMarkers[]? | select(.IsLatest and .LastModified >= $since) | [.Key, .VersionId] | @tsv' |
+     while IFS="$(printf '\t')" read -r key version; do
+       aws s3api delete-object --bucket BUCKET --key "$key" --version-id "$version" </dev/null
+     done
+   ```
+3. Say that the files belong together, and get the data of apps back from their backups. The server is still stopped.
+   Both commands run as its user, with its settings, as they need the options of the store:
+
+   ```sh
+   shelter() {
+     systemd-run --pipe --quiet --collect --uid=shelter --property=EnvironmentFile=/etc/shelter.env \
+       /srv/shelter/target/release/shelter-server "$@" --data /path/to/data
+   }
+   shelter adopt-store
+   shelter app-data restore --missing
+   ```
+
+   The second one says for each project which backup it took. It leaves data alone that is still there.
+4. Start the server with its old options.
+
+If only `app-data/` is lost, the second command is enough. It needs the directory gone: one without `store-id` looks like
+a file system that isn't mounted, so **look first whether it is.** If the directory has a new, empty file system of its
+own, copy the mark of the data directory there, as the user of the server: `cp store-id app-data/`. If only the data of
+one app is lost, use **Restore** in its settings.
+
+Try this once before you need it, on another machine.
 
 ## Upgrades
 

@@ -1,10 +1,18 @@
 "use client";
 
 import * as React from "react";
-import { appLog, type SiteApp } from "$/sites";
-import { useLoad } from "@/components/requests";
+import { appLog, endStuckApp, type ProjectSites, type SiteApp } from "$/sites";
+import { useLoad, useTask } from "@/components/requests";
 import { FailureReason } from "@/components/site-notes";
 import { Time } from "@/components/time";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogContent,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Badge, BadgeDot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
@@ -25,7 +33,7 @@ export function AppState({ app }: { app: SiteApp }) {
         {app.state === "starting" && <BadgeDot pulse />}
         {label}
       </Badge>
-      {app.since !== null && <Time value={app.since} />}
+      {app.doing === null ? app.since !== null && <Time value={app.since} /> : app.doing}
     </span>
   );
 }
@@ -75,4 +83,40 @@ function AppLog({ path, proposal }: { path: string; proposal: number | null }) {
 /** Why an app doesn't start, for those who may read its log. */
 export function AppFailure({ app }: { app: SiteApp }) {
   return app.reason === null ? null : <div className="text-caption"><FailureReason text={app.reason} /></div>;
+}
+
+/**
+ * Ends an app of production that has been storing its data since `since`, which is very long. Says first what that costs.
+ * `children` is the text of the button.
+ */
+export function EndStuckApp({ path, since, ended, children }: {
+  path: string;
+  since: string;
+  ended: (sites: ProjectSites) => void;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = React.useState(false);
+  const { busy, error, run } = useTask();
+  return (
+    <AlertDialog open={open} onOpenChange={setOpen}>
+      <AlertDialogTrigger render={<Button type="button" size="sm" variant="secondary" />}>{children}</AlertDialogTrigger>
+      <AlertDialogContent>
+        <AlertDialogHeader title="End the app without its data?">
+          The app stops, and has been storing its data since <Time value={since} format="dateTime" />. The disk of the server may just be slow. If you end the app now, all that it has not stored yet is lost. The next start checks the data, as after a power cut.
+        </AlertDialogHeader>
+        {error !== null && <p role="alert" className="text-caption text-destructive">{error}</p>}
+        <AlertDialogFooter>
+          <AlertDialogAction
+            disabled={busy}
+            onClick={() => void run(async () => {
+              ended(await endStuckApp(path));
+              setOpen(false);
+            })}
+          >
+            End it and lose that
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }

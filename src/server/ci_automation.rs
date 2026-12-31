@@ -739,7 +739,9 @@ async fn try_store_outcome(
         }
         if matches!(job.kind, JobKind::Trunk | JobKind::Proposal) && state.hosting.is_some() {
             let network = super::site_apps::has_network(state.apps.as_ref());
-            sites::settle(&txn, job, outcome.status == CheckStatus::Passed, network).await?;
+            let disks = state.apps.as_ref().and_then(|apps| apps.disks());
+            let passed = outcome.status == CheckStatus::Passed;
+            sites::settle(&txn, job, passed, network, disks).await?;
         }
     }
     txn.commit().await?;

@@ -20,7 +20,7 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use shelter_effects::app::{
-    App, Provided, Reachable, Token, TokenUse, file_variable, is_secret_name,
+    App, Disk, Provided, Reachable, Token, TokenUse, file_variable, is_secret_name,
 };
 use shelter_proto::host_pattern::split_pattern;
 use treat::extract::Extract;
@@ -55,6 +55,12 @@ const MAX_VALUE_BYTES: usize = 16 << 10;
 pub enum Version {
     /// That of the deployment with this ID.
     Deployment { id: i64, preview: bool },
+    /// That of a deployment of production, which is only tried on a copy of its data.
+    Trial {
+        id: i64,
+        /// Whether it is online.
+        online: bool,
+    },
     /// That of a commit of trunk, for production, before it is stored.
     Trunk { project: ProjectId, commit: String },
 }
@@ -73,6 +79,7 @@ fn deployed(deployments: String) -> Askers {
              CASE WHEN e.proposal_id IS NULL THEN 'production' ELSE 'preview' END AS environment,
              coalesce(json_extract(d.app, '$.secrets'), '[]') AS names,
              coalesce(json_extract(d.app, '$.hosts'), '[]') AS hosts, d.lacked_hosts AS lacked,
+             coalesce(json_extract(d.app, '$.data'), 0) AS data,
              e.proposal_id IS NULL OR {} AS pushed, e.proposal_id IS NULL OR NOT {} AS open,
              e.proposal_id IS NULL OR d.trusted_build AS built,
              CASE WHEN d.allowed_access IS NULL OR {} THEN '{{}}' ELSE d.allowed_access END AS allowed
@@ -97,11 +104,13 @@ impl Version {
     /// The query for its app, with one row.
     fn asker(&self, app: &App) -> Askers {
         match self {
-            Self::Deployment { id, .. } => deployed(serde_json::json!([id]).to_string()),
+            Self::Deployment { id, .. } | Self::Trial { id, .. } => {
+                deployed(serde_json::json!([id]).to_string())
+            }
             Self::Trunk { project, commit } => {
                 let sql =
                     "SELECT 0 AS id, ? AS project_id, ? AS commit_id, 'production' AS environment,
-                               ? AS names, ? AS hosts, '[]' AS lacked, 1 AS pushed, 1 AS open, 1 AS built,
+                               ? AS names, ? AS hosts, '[]' AS lacked, 0 AS data, 1 AS pushed, 1 AS open, 1 AS built,
                                '{}' AS allowed";
                 let names = serde_json::json!(app.secrets).to_string();
                 let hosts = serde_json::json!(app.hosts).to_string();
@@ -214,6 +223,19 @@ pub struct Stamp {
     secrets: Vec<(ProjectAppSecretId, i32)>,
     /// Each with whether it may lead to a private address.
     hosts: Vec<(ProjectAppHostId, bool)>,
+    /// The name and size of the disk with production's data.
+    disk: Option<(String, i64)>,
+}
+
+impl Stamp {
+    pub fn with_disk(self, disk: &Disk) -> Self {
+        let name = disk.path.file_name().unwrap_or_default();
+        let name = name.to_string_lossy().into_owned();
+        Self {
+            disk: Some((name, disk.size_mib.into())),
+            ..self
+        }
+    }
 }
 
 /// The stamps of `askers` now, by the ID of the deployment. One that gets nothing has none.
@@ -233,11 +255,26 @@ async fn stamps(
         id: ProjectAppHostId,
         allow_private: bool,
     }
+    #[derive(FromQueryResult)]
+    struct StoredData {
+        deployment: i64,
+        disk: String,
+        size_mib: i64,
+    }
     let sql = given(&askers, "a.id AS deployment, s.id, s.version");
     let secrets = Secret::find_by_statement(statement(sql, values.clone()));
     let sql = reachable(&askers, "a.id AS deployment, h.id, h.allow_private");
-    let hosts = Host::find_by_statement(statement(sql, values));
+    let hosts = Host::find_by_statement(statement(sql, values.clone()));
+    let sql = format!(
+        "SELECT a.id AS deployment, s.disk, s.size_mib FROM ({askers}) a JOIN project_app_data s
+             ON a.data AND a.environment = 'production' AND s.project_id = a.project_id"
+    );
+    let disks = StoredData::find_by_statement(statement(sql, values));
     let mut stamps: HashMap<i64, Stamp> = HashMap::new();
+    for data in disks.all(db).await? {
+        let stamp = stamps.entry(data.deployment).or_default();
+        stamp.disk = Some((data.disk, data.size_mib));
+    }
     for secret in secrets.all(db).await? {
         let stamp = stamps.entry(secret.deployment).or_default();
         stamp.secrets.push((secret.id, secret.version));
@@ -281,7 +318,12 @@ pub async fn is_current(
     stamp: &Stamp,
 ) -> Result<bool, DbErr> {
     let now = stamps(db, version.asker(app)).await?;
-    Ok(now.into_values().next().unwrap_or_default() == *stamp)
+    let mut now = now.into_values().next().unwrap_or_default();
+    if let Version::Trial { .. } = version {
+        // It has only a copy.
+        now.disk = None;
+    }
+    Ok(now == *stamp)
 }
 
 /// A row of [`Askers`].
@@ -367,7 +409,11 @@ pub async fn take(
         let lacked: Vec<String> = serde_json::from_str(&asker.lacked)?;
         let asking = match version {
             Version::Trunk { .. } => Asking::Trunk,
-            Version::Deployment { .. } => Asking::Online { lacked: &lacked },
+            // It is about to go online, by the rules for that.
+            Version::Trial { online: false, .. } => Asking::Deployment,
+            Version::Deployment { .. } | Version::Trial { .. } => {
+                Asking::Online { lacked: &lacked }
+            }
         };
         let refusal = refusal(&txn, &asker.project_id, app, asking, network);
         if let Some(refusal) = refusal.await? {

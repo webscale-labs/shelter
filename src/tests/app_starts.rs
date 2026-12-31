@@ -43,6 +43,8 @@ fn app() -> App {
         health: None,
         secrets: Default::default(),
         hosts: Default::default(),
+        data: false,
+        try_network: false,
     }
 }
 
@@ -652,7 +654,8 @@ async fn a_server_that_stops_leaves_no_app() {
                 stop: 5 * SECOND,
                 ..Behaviour::default()
             },
-            15,
+            // Its visitors have 3 seconds.
+            8,
         ),
     ] {
         let s = server(4);
@@ -660,7 +663,7 @@ async fn a_server_that_stops_leaves_no_app() {
         let app = production(1);
         // One of them never ends by itself.
         let open = s.apps.open(&app, Instant::now() + SECOND).await;
-        let hangs = at_most == 15;
+        let hangs = at_most == 8;
         let open = open.ok().filter(|_| hangs);
         assert_eq!(s.host.machines.now(), 1);
         let stopped = Instant::now();

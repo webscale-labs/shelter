@@ -6,8 +6,13 @@
 
 mod api;
 mod app_access;
+mod app_backups;
+mod app_change;
+mod app_data;
+mod app_data_random;
 mod app_hosts;
 mod app_network;
+mod app_rollbacks;
 mod app_starts;
 mod auth;
 mod badges;
@@ -210,9 +215,7 @@ impl TestStore {
         let Ok(run) = std::env::var("NEXTEST_RUN_ID") else {
             return Self::empty_database().await;
         };
-        let file = std::env::current_exe()
-            .unwrap()
-            .with_extension("empty-db");
+        let file = std::env::current_exe().unwrap().with_extension("empty-db");
         if let Ok(shared) = std::fs::read(&file)
             && let Some(database) = shared.strip_prefix(run.as_bytes())
         {

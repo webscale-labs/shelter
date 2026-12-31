@@ -35,6 +35,8 @@ use treat::sqlite::WriteTx;
 use crate::AppState;
 use crate::server::access;
 use crate::server::app_access::{self, Asking, Version};
+use crate::server::app_change::{self, Change, RollBackData};
+use crate::server::app_data::{self, Disks};
 use crate::server::app_hosts::{app_host, other_port};
 use crate::server::auth::SignedIn;
 use crate::server::ci_automation::{Job, JobKind, PACKAGES, impact_manifest, local_system};
@@ -46,7 +48,7 @@ use crate::server::ci_runners::{self, builder_is_trusted};
 use crate::server::ci_shelter_pins::{OutputAudience, SOURCE_FETCH, require_ci_output};
 use crate::server::db::write_txn;
 use crate::server::entities::{project, user};
-use crate::server::enums::ProjectVisibility;
+use crate::server::enums::{AppEnvironment, ProjectVisibility};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::nix_cache::Bundle;
 use crate::server::nix_store;
@@ -55,7 +57,8 @@ use crate::server::projects::{can_maintain, find_by_path, role_of};
 use crate::server::query::{column, exists, scalar, statement};
 use crate::server::repo::files::{EntryKind, PathRead, text};
 use crate::server::repo::snapshot::Snapshot;
-use crate::server::site_apps::{self, AppPhase, Deployed};
+use crate::server::secrets::{self, DataChange};
+use crate::server::site_apps::{self, AppPhase, Apps, Deployed, Stuck};
 use crate::server::site_files::{self, Index};
 use crate::server::site_previews::{self, ProposalSite, all_pushed, is_current, waits};
 use crate::server::storage::now_millis;
@@ -427,6 +430,8 @@ impl Config {
         let mut health = None;
         let mut secrets = BTreeSet::new();
         let mut hosts = BTreeSet::new();
+        let mut data = false;
+        let mut try_network = false;
         for (key, value) in table {
             match (key.as_str(), value) {
                 ("package", Value::String(name)) => package = name,
@@ -481,8 +486,19 @@ impl Config {
                         hosts.insert(host);
                     }
                 }
+                ("data", Value::Boolean(stores)) => data = stores,
+                ("data", _) => return Err(wrong_value("app.data", "true or false")),
+                ("try_network", Value::Boolean(on)) => try_network = on,
+                ("try_network", _) => {
+                    return Err(wrong_value("app.try_network", "true or false"));
+                }
                 (key, _) => return Err(unknown_key(&format!("app.{key}"))),
             }
+        }
+        // Without data, its try reaches the hosts anyway.
+        if try_network && (!data || hosts.is_empty()) {
+            let needs = "`app.try_network` needs `app.data` and `app.hosts`.";
+            return Err(format!("`{CONFIG}`: {needs}"));
         }
         // An app has a listener of Shelter's on this address for each host with another port than the web's.
         let taken = |host: &String| other_port(host) == Some(port);
@@ -513,6 +529,8 @@ impl Config {
                 health,
                 secrets,
                 hosts,
+                data,
+                try_network,
             }),
         })
     }
@@ -618,6 +636,14 @@ impl Target {
             Self::Preview(_) => THE_PROPOSAL,
         };
         let wanted = wanted(state, project, job, (&job.commit_id, manifest), whose).await?;
+        if let Ok(Wanted { app: Some(app), .. }) = &wanted {
+            let disks = state.apps.as_ref().and_then(Apps::disks);
+            let preview = matches!(self, Self::Preview(_));
+            let refusal = app_data::refusal(&state.db, disks, &job.project_id, app, preview);
+            if let Some(refusal) = refusal.await? {
+                return Ok(Err(refusal));
+            }
+        }
         // A preview starts without the secrets and hosts that it can't get.
         if let (Self::Production(_), Ok(Wanted { app: Some(app), .. })) = (self, &wanted) {
             let network = site_apps::has_network(state.apps.as_ref());
@@ -1208,6 +1234,7 @@ pub(super) async fn settle(
     job: &Job,
     passed: bool,
     network: bool,
+    disks: Option<&Disks>,
 ) -> Result<(), DbErr> {
     #[derive(FromQueryResult)]
     struct Environment {
@@ -1341,7 +1368,13 @@ pub(super) async fn settle(
         .app
         .as_deref()
         .filter(|_| !preview && !pending.failed);
-    if let Some(refusal) = refusal_of(txn, &job.project_id, app, Asking::Trunk, network).await? {
+    let mut refusal = refusal_of(txn, &job.project_id, app, Asking::Trunk, network).await?;
+    if let (Some(app), None) = (app, &refusal) {
+        // Another project may have gone online with data since the job looked.
+        let app: App = serde_json::from_str(app).map_err(|err| DbErr::Json(err.to_string()))?;
+        refusal = app_data::refusal(txn, disks, &job.project_id, &app, false).await?;
+    }
+    if let Some(refusal) = refusal {
         let fail = "UPDATE site_deployments SET reason = ?, nar_id = NULL WHERE id = ?";
         run(fail, vec![refusal.into(), pending.id.into()]).await?;
         pending.failed = true;
@@ -1467,6 +1500,11 @@ pub struct SiteDeployment {
     pub private_inputs: Vec<String>,
     /// If it waits: whether there are others.
     pub hidden_inputs: bool,
+    /// Whether its app stores data.
+    pub stores_data: bool,
+    /// When a newer version got the data after it, for maintainers. A rollback can take that of before, if its backup is
+    /// still there.
+    pub data_before: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -1479,8 +1517,24 @@ pub struct SiteApp {
     pub reason: Option<String>,
     /// `None` if nobody opened it since the server started.
     pub since: Option<DateTime<Utc>>,
+    /// What it waits for, or what happens to its data.
+    pub doing: Option<String>,
+    /// Since when it, or the version before it, has been storing its data, if that takes very long. A maintainer may end
+    /// it then ([`end_app`]).
+    pub stores_since: Option<DateTime<Utc>>,
     /// Whether the viewer may read its log.
     pub log: bool,
+    /// How full the disk with its data is, for those who may read its log. `None` if it stores none, or didn't run
+    /// since the server started.
+    pub data: Option<AppDataUse>,
+}
+
+/// How much an app stores, in bytes.
+#[treat::schema]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AppDataUse {
+    pub used: u64,
+    pub size: u64,
 }
 
 #[treat::schema]
@@ -1575,6 +1629,7 @@ pub(crate) async fn sites_of(
         state: SiteDeploymentState,
         active: bool,
         is_app: bool,
+        stores_data: bool,
         reason: Option<String>,
         private_inputs: String,
         open_inputs: String,
@@ -1582,17 +1637,21 @@ pub(crate) async fn sites_of(
     }
     let rows = Row::find_by_statement(statement(
         "SELECT d.id, d.commit_id, d.state, d.id IS e.active_id AS active,
-             d.app IS NOT NULL AS is_app, d.reason, d.private_inputs, e.open_inputs, d.created_at
+             d.app IS NOT NULL AS is_app, coalesce(d.app ->> 'data', 0) AS stores_data, d.reason, d.private_inputs, e.open_inputs, d.created_at
          FROM site_deployments d JOIN site_environments e ON e.id = d.environment_id
          WHERE e.project_id = ? AND e.proposal_id IS NULL AND d.state <> 'pending' ORDER BY d.id DESC",
         [project.id.as_str().into()],
     ));
+    let befores = match sites.can_maintain {
+        true => app_change::befores(db, &project.id).await?,
+        false => Default::default(),
+    };
     let mut deployments = Vec::new();
     let mut app = None;
     for row in rows.all(db).await? {
         let viewer = Some(viewer);
         if row.active && row.is_app {
-            app = site_app(state, viewer, &project.id, row.id, &row.commit_id).await?;
+            app = site_app(state, viewer, &project.id, row.id, &row.commit_id, true).await?;
         }
         let (commit, is_app) = (&row.commit_id, row.is_app);
         let reason = reason_for(state, viewer, &project.id, commit, is_app, row.reason).await?;
@@ -1611,6 +1670,8 @@ pub(crate) async fn sites_of(
             reason,
             private_inputs: inputs.named,
             hidden_inputs: inputs.hidden,
+            stores_data: row.stores_data,
+            data_before: befores.get(&row.id).copied(),
             created_at: DateTime::from_timestamp_millis(row.created_at)
                 .ok_or_else(|| ApiError::internal("a deployment has a bad time"))?,
         });
@@ -1631,17 +1692,34 @@ pub(super) async fn site_app(
     project: &ProjectId,
     deployment: i64,
     commit: &str,
+    production: bool,
 ) -> ApiResult<Option<SiteApp>> {
     let Some(apps) = &state.apps else {
         return Ok(None);
     };
     let log = log_refusal(state, viewer, project, commit).await?.is_none();
     let status = apps.status(deployment);
+    let changing = production
+        .then(|| apps.disks()?.doing(project.storage_id()))
+        .flatten();
+    let usage = apps
+        .usage(project.storage_id())
+        .filter(|_| production && log);
     Ok(Some(SiteApp {
         state: status.state,
         reason: status.reason.filter(|_| log),
         since: status.since,
+        doing: status.doing.or(changing).map(str::to_owned),
+        stores_since: stuck(state, project, deployment, production)
+            .await?
+            .iter()
+            .map(|stuck| stuck.since)
+            .min(),
         log,
+        data: usage.map(|usage| AppDataUse {
+            used: usage.used,
+            size: usage.size,
+        }),
     }))
 }
 
@@ -1753,6 +1831,68 @@ pub(crate) async fn restart(
         apps.restart(deployment);
     }
     tracing::info!(project = path, user = %user.id, deployment, "restarted an app");
+    sites_of(state, user, &project).await
+}
+
+/// The apps that have been storing their data for very long and that keep `deployment`, which is online, from starting:
+/// earlier runs of it, or other versions of the same environment.
+async fn stuck(
+    state: &AppState,
+    project: &ProjectId,
+    deployment: i64,
+    production: bool,
+) -> Result<Vec<Stuck>, DbErr> {
+    let Some(apps) = &state.apps else {
+        return Ok(Vec::new());
+    };
+    let mut stuck = apps.stuck(project.storage_id(), !production);
+    if production || stuck.is_empty() {
+        return Ok(stuck);
+    }
+    let same = "SELECT o.id FROM site_deployments d
+                    JOIN site_deployments o ON o.environment_id = d.environment_id
+                WHERE d.id = ?";
+    let same: Vec<i64> = column(&state.db, same, [deployment.into()]).await?;
+    stuck.retain(|stuck| same.contains(&stuck.deployment));
+    Ok(stuck)
+}
+
+/// Ends an app that has been storing its data for very long, so that the next one can start. What isn't stored yet is
+/// lost. The audit log says who did that.
+pub(crate) async fn end_app(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    which: Which,
+) -> ApiResult<ProjectSites> {
+    let project = maintained(state, user, path).await?;
+    let apps = state.apps.as_ref();
+    let apps = apps.ok_or_else(|| ApiError::conflict("no_apps", site_apps::REFUSAL))?;
+    let production = matches!(which, Which::Production);
+    let stuck = match which {
+        // Also if production is off by now.
+        Which::Production => apps.stuck(project.id.storage_id(), false),
+        _ => {
+            let (deployment, _) = which.find(state, &project.id).await?;
+            stuck(state, &project.id, deployment, false).await?
+        }
+    };
+    if stuck.is_empty() {
+        let why = "No app has been storing its data for longer than 10 minutes, so there is nothing to end.";
+        return Err(ApiError::conflict("not_stuck", why));
+    }
+    let environment = match production {
+        true => AppEnvironment::Production,
+        false => AppEnvironment::Preview,
+    };
+    // Before the end, so that it is there whatever happens.
+    let change = DataChange::GivenUp(environment);
+    secrets::record_data(&state.db, &project.id, change, None, &user.id).await?;
+    for stuck in stuck {
+        tracing::warn!(project = path, user = %user.id, deployment = stuck.deployment, "someone ended an app that was \
+             storing its data. What wasn't stored yet is lost");
+        apps.give_up(stuck);
+    }
     sites_of(state, user, &project).await
 }
 
@@ -1872,32 +2012,64 @@ async fn refusal_of(
 }
 
 /// Refuses to put the `app` of a deployment, as `site_deployments` has it, online in production of `project`
-/// without the secrets that it needs.
-pub(super) async fn check_secrets(
+/// without the secrets that it needs, or without a place for its data.
+pub(super) async fn check_app(
     db: &impl ConnectionTrait,
     project: &ProjectId,
     app: Option<&str>,
     network: bool,
+    disks: Option<&Disks>,
 ) -> ApiResult<()> {
     let refusal = refusal_of(db, project, app, Asking::Deployment, network).await?;
     refusal.map_or(Ok(()), |refusal| {
         Err(ApiError::conflict("missing_secrets", refusal))
+    })?;
+    let Some(app) = app else { return Ok(()) };
+    let app: App = serde_json::from_str(app).map_err(ApiError::internal)?;
+    let refusal = app_data::refusal(db, disks, project, &app, false).await?;
+    refusal.map_or(Ok(()), |refusal| {
+        Err(ApiError::conflict("no_app_data", refusal))
     })
 }
 
-/// Puts an older site of production online, until a push changes the site. Not for everyone if it has private
-/// inputs that nobody allowed, and no app if this server runs none, or if it can't get its secrets.
-pub(crate) async fn roll_back(
-    state: &AppState,
-    user: &user::Model,
-    path: &str,
-    deployment: i64,
-) -> ApiResult<ProjectSites> {
-    let project = maintained(state, user, path).await?;
-    if addresses(state, &project.id).await?.is_none() {
-        return Err(no_site());
+/// Which older site of production to put online, and how.
+#[derive(Debug, serde::Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct RollBack {
+    pub deployment: i64,
+    /// For an app with data.
+    #[serde(default)]
+    pub data: RollBackData,
+    /// Whether an app with data goes online without a try on a copy of that.
+    #[serde(default)]
+    pub untried: bool,
+}
+
+impl From<i64> for RollBack {
+    fn from(deployment: i64) -> Self {
+        Self {
+            deployment,
+            data: RollBackData::Keep,
+            untried: false,
+        }
     }
-    let txn = write_txn(&state.db).await?;
+}
+
+/// An older site of production that can go online.
+pub(super) struct Older {
+    pub environment: i64,
+    app: Option<App>,
+}
+
+/// Looks whether `deployment` can go online again. Not for everyone if it has private inputs that nobody allowed,
+/// and no app if this server runs none, or if it can't get its secrets or data.
+pub(super) async fn may_roll_back(
+    state: &AppState,
+    txn: &impl ConnectionTrait,
+    user: &user::Model,
+    project: &ProjectId,
+    deployment: i64,
+) -> ApiResult<Older> {
     // Its private inputs, if they are in the way.
     #[derive(FromQueryResult)]
     struct Found {
@@ -1914,9 +2086,9 @@ pub(crate) async fn roll_back(
          WHERE d.id = ? AND d.state = 'ready' AND p.id = ? AND e.proposal_id IS NULL",
         closes("d.private_inputs")
     );
-    let of = [deployment.into(), project.id.as_str().into()];
+    let of = [deployment.into(), project.as_str().into()];
     let found = Found::find_by_statement(statement(sql, of));
-    let found = found.one(&txn).await?.ok_or_else(|| {
+    let found = found.one(txn).await?.ok_or_else(|| {
         ApiError::not_found(
             "deployment_not_found",
             format!("The site has no deployment {deployment} to roll back to."),
@@ -1926,10 +2098,11 @@ pub(crate) async fn roll_back(
         return Err(ApiError::conflict("no_apps", site_apps::REFUSAL));
     }
     let network = site_apps::has_network(state.apps.as_ref());
-    check_secrets(&txn, &project.id, found.app.as_deref(), network).await?;
+    let disks = state.apps.as_ref().and_then(Apps::disks);
+    check_app(txn, project, found.app.as_deref(), network, disks).await?;
     if found.closed {
         let (inputs, open) = (&found.private_inputs, &found.open_inputs);
-        let closing = ClosingInputs::of(&txn, Some(user), &project.id, inputs, open).await?;
+        let closing = ClosingInputs::of(txn, Some(user), project, inputs, open).await?;
         let mut refusal = "Contains private inputs".to_owned();
         let named = closing.named;
         if !named.is_empty() {
@@ -1942,11 +2115,89 @@ pub(crate) async fn roll_back(
         }
         return Err(ApiError::conflict("private_inputs", refusal));
     }
-    // Also instead of what "Deploy trunk" started.
-    put_online(&txn, found.environment, deployment).await?;
-    txn.commit().await?;
+    let app = found.app.as_deref().map(serde_json::from_str).transpose();
+    Ok(Older {
+        environment: found.environment,
+        app: app.map_err(ApiError::internal)?,
+    })
+}
+
+/// Puts an older site of production online ([`may_roll_back`]), until a push changes the site. An app with data is
+/// tried on a copy of it before.
+pub(crate) async fn roll_back(
+    state: &AppState,
+    user: &user::Model,
+    path: &str,
+    to: impl Into<RollBack>,
+) -> ApiResult<ProjectSites> {
+    let to = to.into();
+    let deployment = to.deployment;
+    let project = maintained(state, user, path).await?;
+    if addresses(state, &project.id).await?.is_none() {
+        return Err(no_site());
+    }
+    let txn = write_txn(&state.db).await?;
+    let older = may_roll_back(state, &txn, user, &project.id, deployment).await?;
+    if older.app.is_some_and(|app| app.data) {
+        txn.rollback().await?;
+        let version = production_app(&state.db, &project.id, Some(deployment)).await?;
+        let backup = match to.data {
+            RollBackData::Keep => None,
+            RollBackData::Before => app_change::before(state, &project.id, deployment).await?,
+        };
+        let change = Change {
+            project: project.clone(),
+            version,
+            puts_online: Some(user.clone()),
+            own_data: to.data == RollBackData::Before && backup.is_none(),
+            backup,
+            untried: to.untried,
+            by: user.id.clone(),
+        };
+        app_change::start(state, change).await?;
+    } else {
+        if to.data == RollBackData::Before {
+            let why = "This version stores no data.";
+            return Err(ApiError::bad_request("no_app_data", why));
+        }
+        // Also instead of what "Deploy trunk" started.
+        put_online(&txn, older.environment, deployment).await?;
+        txn.commit().await?;
+    }
     tracing::info!(project = path, user = %user.id, deployment, "rolled a site back");
     sites_of(state, user, &project).await
+}
+
+/// The app of `deployment` in production of `project`, or that of the one that is online.
+pub(super) async fn production_app(
+    db: &impl ConnectionTrait,
+    project: &ProjectId,
+    deployment: Option<i64>,
+) -> Result<Option<Deployed>, DbErr> {
+    #[derive(FromQueryResult)]
+    struct Row {
+        id: i64,
+        nar_id: String,
+        store_path: String,
+        app: String,
+    }
+    let sql = "SELECT d.id, d.nar_id, d.store_path, d.app
+               FROM site_environments e JOIN site_deployments d ON d.environment_id = e.id
+               WHERE e.project_id = ?1 AND e.proposal_id IS NULL AND d.id = coalesce(?2, e.active_id)
+                   AND d.state = 'ready' AND d.nar_id IS NOT NULL AND d.app IS NOT NULL";
+    let of = [project.as_str().into(), deployment.into()];
+    let row = Row::find_by_statement(statement(sql, of)).one(db).await?;
+    row.map(|row| {
+        Ok(Deployed {
+            id: row.id,
+            project: project.storage_id(),
+            preview: false,
+            nar_id: row.nar_id,
+            package: row.store_path,
+            app: serde_json::from_str(&row.app).map_err(|err| DbErr::Json(err.to_string()))?,
+        })
+    })
+    .transpose()
 }
 
 /// The tip of trunk of `project`, whose checks `user` may start. `None` if it has no commit.
@@ -2169,8 +2420,15 @@ pub async fn roll_back_site(
     viewer: Extract<SignedIn>,
     path: String,
     deployment: i64,
+    data: RollBackData,
+    untried: bool,
 ) -> ApiResult<ProjectSites> {
-    let sites = roll_back(state, viewer.user(), &path, deployment).await?;
+    let to = RollBack {
+        deployment,
+        data,
+        untried,
+    };
+    let sites = roll_back(state, viewer.user(), &path, to).await?;
     state.live.touch(&path).await;
     Ok(sites)
 }
@@ -2209,9 +2467,35 @@ pub async fn restart_app(
     restart(state, viewer.user(), &path, Which::Production).await
 }
 
+/// Ends the app of production of the project at `path` that has been storing its data for very long. What isn't stored
+/// yet is lost.
+#[treat::rpc(browser)]
+pub async fn end_stuck_app(
+    state: &AppState,
+    viewer: Extract<SignedIn>,
+    path: String,
+) -> ApiResult<ProjectSites> {
+    end_app(state, viewer.user(), &path, Which::Production).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_try_needs_data_and_hosts_for_its_network() {
+        for config in [
+            "[app]\ntry_network = true\n",
+            "[app]\ndata = true\ntry_network = true\n",
+            "[app]\nhosts = ['api.example.org']\ntry_network = true\n",
+            "[app]\ndata = true\nhosts = ['api.example.org']\ntry_network = 1\n",
+        ] {
+            let why = Config::parse(config).unwrap_err();
+            assert!(why.contains("app.try_network"), "{why}");
+        }
+        let config = "[app]\ndata = true\nhosts = ['api.example.org']\ntry_network = true\n";
+        assert!(Config::parse(config).is_ok());
+    }
 
     #[test]
     fn a_config_has_only_known_keys() {
@@ -2250,6 +2534,8 @@ mod tests {
                 health: health.map(str::to_owned),
                 secrets: BTreeSet::new(),
                 hosts: BTreeSet::new(),
+                data: false,
+                try_network: false,
             }),
         };
         let long = format!("/{}", "x".repeat(MAX_HEALTH_BYTES - 1));

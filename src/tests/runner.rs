@@ -843,7 +843,10 @@ impl Runners {
         let before = at.checked_sub(1).map(|at| commits[at].as_str());
         let job = self.queue(kind, &commits[at], before, None).await;
         self.run(runner, vm).await;
-        let checks = vm.calls().into_iter().find(|call| call.starts_with("check"));
+        let checks = vm
+            .calls()
+            .into_iter()
+            .find(|call| call.starts_with("check"));
         (self.status(job).await, checks.unwrap())
     }
 
@@ -867,12 +870,20 @@ async fn a_broken_package_keeps_trunk_failing_until_it_builds() {
         &broken,
         // Pushes of something else.
         &broken,
-        &[("packages", "app", "app-2"), ("packages", "lib", "lib-2"), DEPLOY],
+        &[
+            ("packages", "app", "app-2"),
+            ("packages", "lib", "lib-2"),
+            DEPLOY,
+        ],
         // What failed is gone, but the last change of the other package has no build that passed.
         &[("packages", "lib", "lib-2"), DEPLOY],
         &[("packages", "lib", "lib-2"), DEPLOY],
         &broken,
-        &[("packages", "app", "app-1"), ("packages", "lib", "lib-2"), DEPLOY],
+        &[
+            ("packages", "app", "app-1"),
+            ("packages", "lib", "lib-2"),
+            DEPLOY,
+        ],
     ];
     let (r, runner, vm, commits) = pushes("alice/red", &flakes, &["app-2"]).await;
     let mut deployed = Vec::new();
@@ -946,9 +957,11 @@ async fn a_build_makes_up_for_every_earlier_one_that_has_not_passed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deploy_bookmark_makes_up_for_its_own_builds() {
     let old = [("packages", "app", "app-1")];
-    let new = [("packages", "app", "app-2"), ("effects", "deploy", "deploy")];
-    let (r, runner, vm, commits) =
-        pushes("alice/branches", &[&old, &new, &new], &["app-2"]).await;
+    let new = [
+        ("packages", "app", "app-2"),
+        ("effects", "deploy", "deploy"),
+    ];
+    let (r, runner, vm, commits) = pushes("alice/branches", &[&old, &new, &new], &["app-2"]).await;
     let vm = (&runner, &vm);
     r.build(vm, "trunk", &commits, 0).await;
     for commit in &commits[1..] {
@@ -968,7 +981,9 @@ async fn a_deploy_bookmark_makes_up_for_its_own_builds() {
         execute(&r.f.state.db, sql, [name.into()]).await;
     };
     bookmark("live").await;
-    let other = r.queue("deploy", &commits[2], Some(&commits[1]), None).await;
+    let other = r
+        .queue("deploy", &commits[2], Some(&commits[1]), None)
+        .await;
     bookmark("other").await;
     r.run(vm.0, vm.1).await;
     assert_eq!(r.status(other).await, "passed");
@@ -1003,12 +1018,20 @@ async fn a_deploy_bookmark_builds_only_what_changed_since_its_last_good_build() 
         (&commits[1], "failed", "check app-2"),
         (&commits[2], "failed", "check app-2"),
     ] {
-        let job = r.queue("deploy", commit, before.replace(&**commit), None).await;
+        let job = r
+            .queue("deploy", commit, before.replace(&**commit), None)
+            .await;
         let sql = "UPDATE sandbox_jobs SET bookmark = 'live' WHERE id = ?";
         execute(&r.f.state.db, sql, [job.into()]).await;
         r.run(vm.0, vm.1).await;
-        let checks = vm.1.calls().into_iter().find(|call| call.starts_with("check "));
-        assert_eq!(sorted((r.status(job).await, checks.unwrap())), ended(status, built));
+        let checks =
+            vm.1.calls()
+                .into_iter()
+                .find(|call| call.starts_with("check "));
+        assert_eq!(
+            sorted((r.status(job).await, checks.unwrap())),
+            ended(status, built)
+        );
     }
 }
 
@@ -1057,7 +1080,11 @@ async fn the_cache_gets_the_good_packages_of_a_trunk_that_fails() {
         r.build(vm, "trunk", &commits, at).await;
         let built = r.fill_cache(vm).await;
         tries += built.iter().filter(|name| *name == "app-2").count();
-        assert_eq!(built.contains(&"lib-2".to_owned()), at == 2, "push {at}: {built:?}");
+        assert_eq!(
+            built.contains(&"lib-2".to_owned()),
+            at == 2,
+            "push {at}: {built:?}"
+        );
         // Later pushes don't start over with what is broken.
         assert_eq!(tries, if at == 0 { 0 } else { 3 }, "push {at}");
     }
@@ -1072,7 +1099,9 @@ async fn the_cache_gets_the_good_packages_of_a_trunk_that_fails() {
     };
     assert_eq!(builds(&commits[2]).await, [""; 0]);
     // But its page knows the closure.
-    let closures = project.storage.read_closure_snapshots(project.id, &commits[2]);
+    let closures = project
+        .storage
+        .read_closure_snapshots(project.id, &commits[2]);
     assert_eq!(closures.await.unwrap().len(), 1);
     let built = r.build(vm, "trunk", &commits, 4).await;
     assert_eq!(built, ended("passed", "check lib-2"));

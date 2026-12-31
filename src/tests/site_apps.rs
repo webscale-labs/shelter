@@ -30,6 +30,10 @@ use super::visibility::set_visibility;
 use super::{accept, execute, hurried, push_request, refuse, send, send_as, update};
 use crate::AppState;
 use crate::server::app_access::{self, UpsertAppSecret};
+use crate::server::app_backups::Backups;
+use crate::server::app_change::{self, Restore, RollBackData};
+use crate::server::app_data::Disks;
+use crate::server::app_hosts::{self, AllowAppHost};
 use crate::server::client_address::TrustedProxies;
 use crate::server::enums::ProjectVisibility::{Members, Private};
 use crate::server::enums::{AppEnvironment, ProjectRole, ProjectSecretKind};
@@ -37,7 +41,7 @@ use crate::server::nar::testing::{directory, file, link, nar, program};
 use crate::server::nix_cache::Bundle;
 use crate::server::query::scalar;
 use crate::server::site_apps::{Apps, Deployed, MicroVms, Unavailable};
-use crate::server::sites::{self, Address, Content};
+use crate::server::sites::{self, Address, Content, RollBack};
 use crate::server::storage::{ProjectId, SITES, Storage, read_all};
 use crate::server::{site_listener, site_previews};
 
@@ -305,7 +309,7 @@ async fn people_with_a_role_read_the_log_and_maintainers_restart() {
         (reply.status, kind, text)
     };
     // alice owns the project, carol is a collaborator, and bob reads it as everyone does.
-    let asleep = json!({ "state": "asleep", "reason": null, "since": null, "log": true });
+    let asleep = json!({ "state": "asleep", "reason": null, "since": null, "doing": null, "storesSince": null, "data": null, "log": true });
     assert_eq!(app(&f.carol).await, asleep);
     assert_eq!(log(&f.carol, &[]).await.2, "");
     h.visit().await;
@@ -917,8 +921,20 @@ async fn an_app_comes_out_of_a_real_vm() {
 
 /// One real push of an app that goes online, and one of an app that doesn't start. Needs `SHELTER_TEST_APP`,
 /// too.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
+#[test]
+fn a_real_app_answers_and_a_broken_one_never_goes_online() {
+    // Without optimizations, the test takes more than the usual 2 MiB.
+    let thread = std::thread::Builder::new().stack_size(8 << 20);
+    let test = || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(real_apps());
+    };
+    if let Err(panic) = thread.spawn(test).unwrap().join() {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+async fn real_apps() {
     let Some(program) = std::env::var_os("SHELTER_TEST_APP") else {
         eprintln!("skipped: SHELTER_TEST_APP not set");
         return;
@@ -931,8 +947,17 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     let (storage, db) = (f.store.storage.clone(), f.state.db.clone());
     let (cgroups, vault) = (Cgroups::Off, f.state.secrets.clone());
     let vms = MicroVms::open(&vmm, &image, &state_dir, cgroups, storage, db, vault).unwrap();
+    let vms = vms.with_network(true);
     let background = f.state.background.clone();
     let apps = Apps::new("x86_64-linux", 1, std::sync::Arc::new(vms), background);
+    let disks = Disks::new(
+        f.state.db.clone(),
+        f.state.data_dir.clone(),
+        f.store.storage.clone(),
+        f.state.secrets.clone(),
+        2048,
+    );
+    let apps = apps.with_network(true).with_data(disks);
     f.state.apps = Some(apps.clone());
     let _ = hosting(&mut f).await;
     let environment = "INSERT INTO site_environments (project_id, label, system, created_at)
@@ -962,7 +987,7 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     let web = "#!/bin/sh\nd=$(/bin/readlink -f \"$0\"); d=${d%/*}\n\
                exec \"$d/ld-linux-x86-64.so.2\" --library-path \"$d\" \"$d/test-app\" \"$@\"\n";
     let mut parent: Option<bytes::Bytes> = None;
-    let mut push = async |seed: u8, config: &str| {
+    let mut push = async |bookmark: &str, seed: u8, config: &str| {
         let mut objects = Objects::new();
         let mut files: Vec<(&str, &str, &[u8])> = vec![
             ("100644", "flake.nix", flake.as_bytes()),
@@ -987,10 +1012,17 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
         let tree = objects.tree_entries(&entries);
         let parents: Vec<&bytes::Bytes> = parent.iter().collect();
         let commit = objects.commit(seed, &parents, &tree, "app");
-        let moved = update("main", parent.as_ref(), Some(&commit));
-        f.push(objects, vec![moved]).await;
+        let is_main = bookmark == "main";
+        let old = parent.as_ref().filter(|_| is_main);
+        f.push(objects, vec![update(bookmark, old, Some(&commit))])
+            .await;
+        if is_main {
+            parent = Some(commit);
+        } else {
+            let source = json!({ "title": bookmark, "source": { "bookmark": bookmark } });
+            f.propose(&f.alice, source).await;
+        }
         vm::run_jobs(&f.state, &runner).await;
-        parent = Some(commit);
     };
     let left = || {
         ["files", "sandboxes"].map(|name| {
@@ -1009,6 +1041,7 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     let saved = app_access::upsert(&f.state, &f.alice.user, f.path, secret).await;
     saved.unwrap();
     push(
+        "main",
         1,
         "[app]\npackage = 'web'\nhealth = '/'\nsecrets = ['SESSION_KEY']\n",
     )
@@ -1020,8 +1053,8 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
     let app = app.unwrap_or_else(|| panic!("{log:?}"));
     // The try left nothing.
     assert_eq!(left(), [0, 0]);
-    let get = async |target: &str| {
-        let opened = apps.open(&app, Instant::now() + Duration::from_secs(90));
+    let ask = async |app: &Deployed, target: &str| {
+        let opened = apps.open(app, Instant::now() + Duration::from_secs(90));
         let mut connection = opened.await.unwrap();
         let request = format!("GET {target} HTTP/1.1\r\nHost: x\r\n\r\n");
         connection.write_all(request.as_bytes()).await.unwrap();
@@ -1029,11 +1062,13 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
         connection.read_to_string(&mut answer).await.unwrap();
         answer.split_once("\r\n\r\n").unwrap().1.to_owned()
     };
+    let get = async |target: &str| ask(&app, target).await;
     let hello = async || assert_eq!(get("/").await, "Hello from a microVM.\n");
     hello().await;
     assert_eq!(get("/secret?SESSION_KEY").await, "1000 400\n1000 500\n");
 
     push(
+        "main",
         2,
         "[app]\npackage = 'web'\ncommand = ['bin/web', '--exit', '7']\n",
     )
@@ -1054,4 +1089,267 @@ async fn a_real_app_answers_and_a_broken_one_never_goes_online() {
         log.contains("secret: ***") && !log.contains("hunter2"),
         "{log}"
     );
+
+    // Two versions with the same data, one after the other, on the only place.
+    let with_data = "[app]\npackage = 'web'\nhealth = '/'\ndata = true\n";
+    push("main", 3, with_data).await;
+    let first = online(&f.state, PRODUCTION).await.unwrap();
+    assert_eq!(ask(&first, "/data").await, "1000 700 []\n");
+    assert_eq!(ask(&first, "/store?one").await, "");
+    push("main", 4, &format!("{with_data}port = 9090\n")).await;
+    let second = online(&f.state, PRODUCTION).await.unwrap();
+    assert_ne!(second.id, first.id);
+    assert_eq!(ask(&second, "/store?two").await, "one");
+    apps.restart(second.id);
+    assert_eq!(ask(&second, "/store?three").await, "two");
+
+    // While it runs. The backup is of the data before this version.
+    apps.back_up().await;
+    let backups = "SELECT count(*) FROM project_app_backups WHERE verified_at IS NOT NULL";
+    let backups: Option<i64> = scalar(&f.state.db, backups, []).await.unwrap();
+    assert_eq!(backups, Some(1));
+    execute(
+        &f.state.db,
+        "UPDATE project_app_backups SET created_at = '2026-01-01 00:00:00+00:00'",
+        [],
+    )
+    .await;
+    apps.back_up().await;
+    assert_eq!(ask(&second, "/store?four").await, "three");
+    apps.restart(second.id);
+    let disk = "SELECT project_id || '/' || disk FROM project_app_data";
+    let disk: Option<String> = scalar(&f.state.db, disk, []).await.unwrap();
+    let disk = f.state.data_dir.join("app-data").join(disk.unwrap());
+    while left() != [0, 0] {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    std::fs::File::options()
+        .write(true)
+        .open(&disk)
+        .unwrap()
+        .write_all(&[0; 64 << 10])
+        .unwrap();
+    let opened = apps.open(&second, Instant::now() + Duration::from_secs(90));
+    assert!(matches!(
+        opened.await.err(),
+        Some(Unavailable::Failed { .. })
+    ));
+    assert_eq!(
+        apps.status(second.id).reason.as_deref(),
+        Some("The data of the app is damaged. Restore a backup.")
+    );
+    std::fs::remove_file(&disk).unwrap();
+    let keeper = Backups::new(
+        f.state.db.clone(),
+        f.state.data_dir.clone(),
+        f.store.storage.clone(),
+        f.state.secrets.clone(),
+    );
+    let restored = keeper.restore_missing().await.unwrap();
+    assert!(restored[0].from.is_some());
+    apps.restart(second.id);
+    assert_eq!(ask(&second, "/store?five").await, "three");
+
+    // A version whose change of the data fails changes nothing.
+    apps.restart(second.id);
+    while left() != [0, 0] {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let disk = async || {
+        let disk = "SELECT project_id || '/' || disk FROM project_app_data";
+        let disk: Option<String> = scalar(&f.state.db, disk, []).await.unwrap();
+        let disk = f.state.data_dir.join("app-data").join(disk.unwrap());
+        <sha2::Sha256 as sha2::Digest>::digest(std::fs::read(disk).unwrap())
+    };
+    let before = disk().await;
+    let command = |command: &str| format!("{with_data}command = ['bin/web', {command}]\n");
+    push("main", 5, &command("'--migrate', '-bad', '--exit', '7'")).await;
+    assert_eq!(online(&f.state, PRODUCTION).await.unwrap().id, second.id);
+    assert_eq!(disk().await, before);
+    assert_eq!(left(), [0, 0]);
+
+    // One that works has it, with what was stored since its try.
+    assert_eq!(ask(&second, "/store?six").await, "five");
+    push("main", 6, &command("'--migrate', '-new'")).await;
+    let third = online(&f.state, PRODUCTION).await.unwrap();
+    assert_ne!(third.id, second.id);
+    assert_eq!(ask(&third, "/store?seven").await, "six-new");
+    let back = async |to: &Deployed, data: RollBackData| {
+        let to = RollBack {
+            deployment: to.id,
+            data,
+            untried: false,
+        };
+        let back = sites::roll_back(&f.state, &f.alice.user, f.path, to).await;
+        back.map(drop).unwrap();
+    };
+    back(&second, RollBackData::Before).await;
+    assert_eq!(ask(&second, "/store?eight").await, "six");
+    back(&third, RollBackData::Keep).await;
+    assert_eq!(ask(&third, "/store?nine").await, "eight-new");
+
+    // A restore gives the numbers of the moment of the backup.
+    ask(&third, "/number").await;
+    let number = async || -> u64 { ask(&third, "/numbered").await.parse().unwrap() };
+    while number().await < 100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    apps.back_up().await;
+    let old = "UPDATE project_app_backups SET created_at = '2026-01-01 00:00:00+00:00'";
+    execute(&f.state.db, old, []).await;
+    let first = number().await;
+    apps.back_up().await;
+    let last = number().await;
+    let newest = "SELECT id FROM project_app_backups
+                  WHERE verified_at IS NOT NULL AND kind = 'time' ORDER BY created_at DESC";
+    let backup: Option<String> = scalar(&f.state.db, newest, []).await.unwrap();
+    while number().await < last + 100 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let what = Restore {
+        backup: backup.unwrap(),
+        untried: false,
+    };
+    let restored = app_change::restore(&f.state, &f.alice.user, f.path, &what).await;
+    restored.map(drop).unwrap();
+    let there: u64 = ask(&third, "/numbers").await.parse().unwrap();
+    assert!((first..=last).contains(&there), "{first} {there} {last}");
+
+    // A try has no network, unless the app says so: neither the proxy nor a tunnel.
+    let calls = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let listen = async |name: &str| {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host = format!("{name}.localhost:{}", listener.local_addr().unwrap().port());
+        let (heard, name) = (calls.clone(), name.to_owned());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut piece = [0; 1024];
+                let read = stream.read(&mut piece).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&piece[..read]).into_owned();
+                let target = text.split(' ').nth(1).unwrap_or_default();
+                heard.lock().push(format!("{name}{target}"));
+                let answer =
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nhello\n";
+                let _ = stream.write_all(answer).await;
+            }
+        });
+        host
+    };
+    let heard = || std::mem::take(&mut *calls.lock());
+    let (host, test_host) = (listen("live").await, listen("test").await);
+    let mut admin = f.alice.user.clone();
+    admin.is_admin = true;
+    for (host, environment) in [
+        (&host, AppEnvironment::Production),
+        (&test_host, AppEnvironment::Preview),
+    ] {
+        let allowed = AllowAppHost {
+            host: host.clone(),
+            environment,
+            allow_private: true,
+        };
+        let allowed = app_hosts::allow(&f.state, &admin, f.path, allowed).await;
+        allowed.map(drop).unwrap();
+    }
+    let calls_it = format!(
+        "{}hosts = ['{host}']\n",
+        command(&format!("'--call', '{host}'"))
+    );
+    push("main", 7, &calls_it).await;
+    let quiet = online(&f.state, PRODUCTION).await.unwrap();
+    assert_ne!(quiet.id, third.id);
+    assert_eq!(heard(), Vec::<String>::new());
+    assert_eq!(ask(&quiet, "/store?called").await, "nine-new");
+    assert_eq!(heard(), ["live/proxy=", "live/tunnel="]);
+    push("main", 8, &format!("{calls_it}try_network = true\n")).await;
+    let loud = online(&f.state, PRODUCTION).await.unwrap();
+    assert_ne!(loud.id, quiet.id);
+    let tried = ["live/proxy=1", "live/tunnel=1"];
+    assert_eq!(heard(), tried);
+    assert_eq!(ask(&loud, "/store?live").await, "called");
+    heard();
+
+    // A preview has neither the data nor the host of production, and has its own.
+    execute(&f.state.db, "UPDATE projects SET site_previews = 1", []).await;
+    let both = format!("{with_data}hosts = ['{host}', '{test_host}']\n");
+    push("feature", 9, &both).await;
+    let preview = online(&f.state, PREVIEW).await.expect("no preview");
+    // It gets no place of production's.
+    let make_room = async || {
+        apps.restart(loud.id);
+        while left() != [0, 0] {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    make_room().await;
+    assert_eq!(ask(&preview, "/data").await, "1000 700 []\n");
+    assert_eq!(ask(&preview, "/store?of-the-preview").await, "");
+    let client = async |app: &Deployed, host: &str| ask(app, &format!("/client?{host}")).await;
+    let refused = client(&preview, &host).await;
+    assert!(refused.starts_with("error: "), "{refused}");
+    let refused = ask(&preview, &format!("/tunnel?{host}")).await;
+    assert!(refused.contains("403 Forbidden"), "{refused}");
+    assert_eq!(heard(), Vec::<String>::new());
+    assert!(client(&preview, &test_host).await.ends_with("hello\n"));
+    assert_eq!(heard(), ["test/"]);
+
+    // Each version has its own hosts again after a rollback, with the data. So it has after a restore.
+    assert_eq!(ask(&loud, "/store?kept").await, "live");
+    back(&third, RollBackData::Keep).await;
+    heard();
+    let refused = client(&third, &host).await;
+    assert!(refused.starts_with("error: "), "{refused}");
+    assert_eq!(heard(), Vec::<String>::new());
+    assert_eq!(ask(&third, "/store?by-the-third").await, "kept-new");
+    back(&loud, RollBackData::Before).await;
+    heard();
+    assert_eq!(ask(&loud, "/store?changed").await, "kept");
+    assert!(client(&loud, &host).await.ends_with("hello\n"));
+    assert_eq!(heard(), ["live/proxy=", "live/tunnel=", "live/"]);
+    // What the rollback replaced is stored after it.
+    apps.back_up().await;
+    let replaced = "SELECT id FROM project_app_backups
+                    WHERE verified_at IS NOT NULL AND kind = 'replaced' ORDER BY created_at DESC";
+    let backup: Option<String> = scalar(&f.state.db, replaced, []).await.unwrap();
+    let what = Restore {
+        backup: backup.unwrap(),
+        untried: false,
+    };
+    let restored = app_change::restore(&f.state, &f.alice.user, f.path, &what).await;
+    restored.map(drop).unwrap();
+    assert_eq!(ask(&loud, "/store?restored").await, "by-the-third");
+    heard();
+    assert!(client(&loud, &host).await.ends_with("hello\n"));
+    assert_eq!(heard(), ["live/"]);
+    make_room().await;
+    assert_eq!(ask(&preview, "/store?still").await, "of-the-preview");
+
+    // The end of the server keeps what was written without a sync.
+    assert_eq!(ask(&loud, "/write?last").await, "restored");
+    let disk = "SELECT project_id || '/' || disk FROM project_app_data";
+    let disk: Option<String> = scalar(&f.state.db, disk, []).await.unwrap();
+    let disk = f.state.data_dir.join("app-data").join(disk.unwrap());
+    let is_clean = || {
+        use std::os::unix::fs::FileExt as _;
+
+        let mut block = [0; 1024];
+        let file = std::fs::File::open(&disk).unwrap();
+        file.read_exact_at(&mut block, 1024).unwrap();
+        // The state, and the feature that says that the journal has something.
+        block[58] & 1 == 1 && block[96] & 4 == 0
+    };
+    assert!(!is_clean());
+    let background = f.state.background.clone();
+    let closed = background.closed();
+    let server = async {
+        closed.await;
+        Ok::<_, std::convert::Infallible>(())
+    };
+    background.stop();
+    let stopped = Instant::now();
+    let limit = Duration::from_secs(30);
+    let signals = crate::server::background::Signals::new().unwrap();
+    background.serve(server, signals, limit).await.unwrap();
+    assert!(stopped.elapsed() < Duration::from_secs(15));
+    assert!(is_clean());
 }

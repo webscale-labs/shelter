@@ -5,6 +5,7 @@ use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 unsafe extern "C" {
@@ -20,6 +21,8 @@ extern "C" fn terminated(_: i32) {
         _exit(0)
     }
 }
+
+static NUMBER: AtomicU64 = AtomicU64::new(0);
 
 const SIGTERM: i32 = 15;
 const IGNORE: usize = 1;
@@ -53,14 +56,58 @@ fn about() -> String {
     lines.join("\n") + "\n"
 }
 
+/// Stores `text` without waiting until it is on the disk, and stays with much memory. It takes a while to end.
+fn stay(text: &str) -> ! {
+    unsafe { signal(SIGTERM, IGNORE) };
+    let mut file = std::fs::File::create("/data/value").unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+    let memory = vec![1_u8; 300 << 20];
+    println!("stays");
+    loop {
+        std::thread::park();
+        std::hint::black_box((&memory, &file));
+    }
+}
+
 fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    if let [_, stays, text] = &arguments[..]
+        && stays == "--stay"
+    {
+        stay(text);
+    }
     unsafe { signal(SIGTERM, terminated as *const () as usize) };
     print!("{}", about());
     eprintln!("to standard error");
-    if let Some(code) = std::env::args()
-        .skip_while(|argument| argument != "--exit")
-        .nth(1)
-    {
+    let after = |name: &str| {
+        std::env::args()
+            .skip_while(|argument| argument != name)
+            .nth(1)
+    };
+    // Adds this to the stored value, once.
+    if let Some(addition) = after("--migrate") {
+        let old = std::fs::read_to_string("/data/value").unwrap_or_default();
+        if !old.ends_with(&addition) {
+            std::fs::write("/data/value", old + &addition).unwrap();
+        }
+    }
+    // Tells this `host:port` that it starts, through the proxy and by its name, if it has a way there.
+    if let Some(host) = after("--call") {
+        let tried = std::env::var("SHELTER_TRY").unwrap_or_default();
+        for (server, target) in [
+            ("127.0.0.1:3128", format!("http://{host}/proxy={tried}")),
+            (&host, format!("/tunnel={tried}")),
+        ] {
+            if let Ok(mut server) = TcpStream::connect(server) {
+                let _ = write!(
+                    server,
+                    "GET {target} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+                );
+                let _ = server.read_to_string(&mut String::new());
+            }
+        }
+    }
+    if let Some(code) = after("--exit") {
         std::process::exit(code.parse().unwrap());
     }
     let port = std::env::var("PORT").unwrap().parse().unwrap();
@@ -186,6 +233,121 @@ fn answer(mut stream: TcpStream) -> std::io::Result<()> {
         "/fill" => {
             let filled: Vec<Vec<u8>> = (0..number()).map(|_| vec![1; 1 << 20]).collect();
             stream.write_all(whole("200 OK", &format!("{}\n", filled.len())).as_bytes())
+        }
+        // Stores the value on the disk, and answers with what was there before.
+        "/store" => {
+            let old = std::fs::read_to_string("/data/value").unwrap_or_default();
+            let mut file = std::fs::File::create("/data/value")?;
+            file.write_all(value.as_bytes())?;
+            file.sync_all()?;
+            stream.write_all(whole("200 OK", &old).as_bytes())
+        }
+        // From now on stores one number after the other, each on a line of its own.
+        "/number" => {
+            std::thread::spawn(|| {
+                let mut file = std::fs::File::create("/data/numbers").unwrap();
+                for number in 1.. {
+                    writeln!(file, "{number}").unwrap();
+                    file.sync_all().unwrap();
+                    NUMBER.store(number, Ordering::SeqCst);
+                }
+            });
+            stream.write_all(whole("200 OK", "").as_bytes())
+        }
+        // The last number that is stored for sure.
+        "/numbered" => {
+            let number = NUMBER.load(Ordering::SeqCst).to_string();
+            stream.write_all(whole("200 OK", &number).as_bytes())
+        }
+        // How many numbers are there, if none is missing.
+        "/numbers" => {
+            let stored = std::fs::read_to_string("/data/numbers")?;
+            // The last line may be half there.
+            let whole_lines = &stored[..stored.rfind('\n').map_or(0, |end| end + 1)];
+            let numbers: Vec<u64> = (whole_lines.lines())
+                .map(|line| line.parse().unwrap_or_default())
+                .collect();
+            let is_right = numbers.iter().copied().eq(1..=numbers.len() as u64);
+            let answer = if is_right {
+                numbers.len().to_string()
+            } else {
+                "wrong".into()
+            };
+            stream.write_all(whole("200 OK", &answer).as_bytes())
+        }
+        // The owner and mode of the folder with the data, and what is in it.
+        "/data" => {
+            let meta = std::fs::metadata("/data")?;
+            let mut names: Vec<String> = std::fs::read_dir("/data")?
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            let answer = format!("{} {:o} {names:?}\n", meta.uid(), meta.mode() & 0o7777);
+            stream.write_all(whole("200 OK", &answer).as_bytes())
+        }
+        // Files with names that a careless reader stumbles over.
+        "/odd-names" => {
+            std::fs::write("/data/\u{1b}[31mred", "x")?;
+            std::os::unix::fs::symlink("../../etc/passwd", "/data/link")?;
+            std::fs::create_dir("/data/many")?;
+            for number in 0..20_000 {
+                std::fs::File::create(format!("/data/many/{number}"))?;
+            }
+            std::fs::File::open("/data/many")?.sync_all()?;
+            stream.write_all(whole("200 OK", "made\n").as_bytes())
+        }
+        // Writes until the disk is full. Answers with the MiB and the error.
+        "/fill-data" => {
+            let mut file = std::fs::File::create("/data/filled")?;
+            let mut written = 0;
+            let error = loop {
+                if let Err(error) = file.write_all(&[1; 1 << 20]) {
+                    break error;
+                }
+                written += 1;
+            };
+            let _ = file.sync_all();
+            let answer = format!("{written} {error}\n");
+            stream.write_all(whole("200 OK", &answer).as_bytes())
+        }
+        // What `/fill-data` wrote.
+        "/filled" => {
+            let mut file = std::fs::File::open("/data/filled")?;
+            let length = file.metadata()?.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            )?;
+            std::io::copy(&mut file, &mut stream).map(drop)
+        }
+        // As `/store`, but without a sync.
+        "/write" => {
+            let old = std::fs::read_to_string("/data/value").unwrap_or_default();
+            std::fs::write("/data/value", value)?;
+            stream.write_all(whole("200 OK", &old).as_bytes())
+        }
+        // The same, by a process that outlives this one.
+        "/stay" => {
+            let old = std::fs::read_to_string("/data/value").unwrap_or_default();
+            let mut child = std::process::Command::new(std::env::current_exe()?)
+                .args(["--stay", value])
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            let mut said = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            said.read_line(&mut line)?;
+            assert_eq!(line, "stays\n");
+            stream.write_all(whole("200 OK", &old).as_bytes())
+        }
+        // Keeps a file of the disk open in a process that outlives this one.
+        "/linger" => {
+            std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "exec 9>/data/lingers; trap '' TERM; while :; do sleep 1; done",
+                ])
+                .spawn()?;
+            stream.write_all(whole("200 OK", "lingers\n").as_bytes())
         }
         "/ignore-sigterm" => {
             unsafe { signal(SIGTERM, IGNORE) };

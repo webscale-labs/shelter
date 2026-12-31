@@ -109,13 +109,23 @@ impl Hosted {
         system: Option<&'static str>,
         network: bool,
     ) -> Self {
+        let apps = |state: &AppState, host: &Arc<FakeApps>| {
+            host.network.store(network, Ordering::SeqCst);
+            let background = state.background.clone();
+            Some(Apps::new(system?, 4, host.clone(), background).with_network(network))
+        };
+        Self::on_server(path, script, apps).await
+    }
+
+    /// On a server with the apps that `apps` gives.
+    pub(super) async fn on_server(
+        path: &'static str,
+        script: Script,
+        apps: impl FnOnce(&AppState, &Arc<FakeApps>) -> Option<Apps>,
+    ) -> Self {
         let mut f = ProjectFixture::new(path).await;
-        let apps = FakeApps::of(&f.state);
-        apps.network.store(network, Ordering::SeqCst);
-        f.state.apps = system.map(|system| {
-            let background = f.state.background.clone();
-            Apps::new(system, 4, apps.clone(), background).with_network(network)
-        });
+        let host = FakeApps::of(&f.state);
+        f.state.apps = apps(&f.state, &host);
         let listener = hosting(&mut f).await;
         let (mut web, _, context) = super::auth::signed_in_leah(&f.store).await;
         web.hosting = Some(domains());
@@ -128,7 +138,7 @@ impl Hosted {
             listener,
             web,
             context,
-            apps,
+            apps: host,
         }
     }
 

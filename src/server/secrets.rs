@@ -22,18 +22,22 @@ use treat::extract::Extract;
 use crate::AppState;
 use crate::server::access;
 use crate::server::app_access;
+use crate::server::app_backups;
 use crate::server::auth::SignedIn;
 use crate::server::ci::guest;
 use crate::server::ci_options;
 use crate::server::db::write_txn;
 use crate::server::entities::{
-    project_app_secret, project_secret, project_ssh_ca_key, secret_audit_event, user,
+    project_app_backup, project_app_secret, project_secret, project_ssh_ca_key, secret_audit_event,
+    user,
 };
 use crate::server::enums::{AppEnvironment, ProjectSecretKind, SecretAvailability};
 use crate::server::error::{ApiError, ApiResult};
 use crate::server::key_file;
 use crate::server::query::{scalar, statement};
-use crate::server::typeid::{ProjectId, ProjectSecretId, SecretAuditId, UserId};
+use crate::server::typeid::{
+    ProjectAppBackupId, ProjectId, ProjectSecretId, SecretAuditId, UserId,
+};
 
 const KEY_FILE: &str = "secrets.key";
 /// Envelope format byte for AES-256-GCM (1-byte version + 12-byte nonce + ciphertext+tag).
@@ -104,13 +108,23 @@ impl SecretVault {
             .into_tuple::<(ProjectId, Vec<u8>)>()
             .all(db)
             .await?;
+        let backups = project_app_backup::Entity::find()
+            .select_only()
+            .columns([
+                project_app_backup::Column::ProjectId,
+                project_app_backup::Column::Id,
+                project_app_backup::Column::Key,
+            ])
+            .into_tuple::<(ProjectId, ProjectAppBackupId, Vec<u8>)>()
+            .all(db)
+            .await?;
         let remedy = "restore the file from the backup that belongs to this database, or see \
                       \"Project secrets key\" in docs/operations.md if there is none";
-        let encrypted = secrets.len() + app_secrets.len() + ca_keys.len();
+        let encrypted = secrets.len() + app_secrets.len() + ca_keys.len() + backups.len();
         ensure!(
             encrypted == 0 || path.try_exists()?,
-            "{} is missing, but the database has {encrypted} project secrets and SSH CA keys that \
-             only it can decrypt; {remedy}",
+            "{} is missing, but the database has {encrypted} project secrets, SSH CA keys and \
+             backups of apps that only it can decrypt; {remedy}",
             path.display()
         );
         let file = key_file::load_or_create(&path)?;
@@ -125,9 +139,11 @@ impl SecretVault {
                     .any(|(project, row)| opens(project.as_str(), row))
                 || app_secrets.iter().any(|(project, environment, name, row)| {
                     opens(&app_access::bound_to(project, *environment, name), row)
-                }),
-            "{} can't decrypt any of the {encrypted} project secrets and SSH CA keys in the \
-             database; {remedy}",
+                })
+                || (backups.iter())
+                    .any(|(project, id, key)| opens(&app_backups::bound_to(project, id), key)),
+            "{} can't decrypt any of the {encrypted} project secrets, SSH CA keys and backups of apps in \
+             the database; {remedy}",
             path.display()
         );
         Ok(vault)
@@ -638,6 +654,58 @@ pub(crate) enum Subject<'a> {
     Host(&'a str),
 }
 
+/// What someone did with the data of an app.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DataChange {
+    BackedUp,
+    Restored,
+    Downloaded,
+    Deleted,
+    Resized,
+    /// Someone ended an app of this environment that was still storing its data.
+    GivenUp(AppEnvironment),
+}
+
+/// Writes to the audit log what `actor` did with the data of the app of `project`, and with which backup.
+pub(crate) async fn record_data(
+    txn: &impl ConnectionTrait,
+    project: &ProjectId,
+    change: DataChange,
+    backup: Option<&project_app_backup::Model>,
+    actor: &UserId,
+) -> Result<(), DbErr> {
+    let action = match change {
+        DataChange::BackedUp => "data_backed_up",
+        DataChange::Restored => "data_restored",
+        DataChange::Downloaded => "data_downloaded",
+        DataChange::Deleted => "data_deleted",
+        DataChange::Resized => "data_resized",
+        DataChange::GivenUp(_) => "data_given_up",
+    };
+    let environment = match change {
+        DataChange::GivenUp(environment) => environment,
+        _ => AppEnvironment::Production,
+    };
+    let event = secret_audit_event::ActiveModel {
+        id: Set(SecretAuditId::new()),
+        project_id: Set(project.clone()),
+        secret_id: Set(None),
+        secret_name: Set(String::new()),
+        job_id: Set(None),
+        host: Set(String::new()),
+        port: Set(0),
+        action: Set(action.to_owned()),
+        hit_count: Set(1),
+        created_at: Set(Utc::now()),
+        actor_id: Set(Some(actor.clone())),
+        commit_id: Set(backup.and_then(|backup| backup.commit_id.clone())),
+        environment: Set(Some(environment)),
+        backup_id: Set(backup.map(|backup| backup.id.clone())),
+    };
+    event.insert(txn).await?;
+    Ok(())
+}
+
 /// Writes to the audit log what `actor` did with `subject`, that of `environment` if it is one of apps. Without a
 /// `secret_id`, which a deleted one can't have.
 pub(crate) async fn record_change(
@@ -680,6 +748,7 @@ pub(crate) async fn record_change(
         actor_id: Set(Some(actor.clone())),
         commit_id: Set(commit),
         environment: Set(environment),
+        backup_id: Set(None),
     }
     .insert(txn)
     .await?;
@@ -773,6 +842,7 @@ pub(crate) async fn record_uses(
             actor_id: Set(None),
             commit_id: Set(None),
             environment: Set(None),
+            backup_id: Set(None),
         }
         .insert(db)
         .await?;

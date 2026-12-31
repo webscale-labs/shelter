@@ -77,6 +77,11 @@ impl Registry {
         &self.storage
     }
 
+    #[cfg(test)]
+    pub fn shared_storage(&self) -> Arc<Storage> {
+        self.storage.clone()
+    }
+
     /// The project at `key`. A loaded one that storage has replaced by another project is dropped:
     /// another server process deleted or moved it, and created the project that has the path now.
     ///

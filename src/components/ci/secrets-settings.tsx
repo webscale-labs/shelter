@@ -37,7 +37,8 @@ const AVAILABILITIES: Record<SecretAvailability, { label: string; name: string }
 };
 
 /** The secret of an entry of the audit log, or the host of an app. */
-function auditName({ name, host, port }: SecretAuditSummary): string {
+function auditName({ name, host, port, action }: SecretAuditSummary): string {
+  if (action.startsWith("data_")) return "Data of the app";
   if (name) return name;
   const address = host.includes(":") ? `[${host}]` : host;
   return port ? `${address}:${port}` : address;
@@ -48,6 +49,7 @@ function auditText(entry: SecretAuditSummary): string {
   const app = entry.environment && (entry.environment === "preview" ? "previews" : entry.environment);
   const where = app ? ` for ${app}` : "";
   const who = entry.actor ? ` by ${entry.actor}` : "";
+  const ofCommit = entry.commitId ? ` of ${shortId(entry.commitId)}` : "";
   switch (entry.action) {
     case "secret_set": return `set${where}${who}`;
     case "secret_replaced": return `replaced${where}${who}`;
@@ -57,6 +59,12 @@ function auditText(entry: SecretAuditSummary): string {
     case "host_allowed": return `allowed${where}${who}`;
     case "private_host_allowed": return `allowed with private addresses${where}${who}`;
     case "host_removed": return `removed${where}${who}`;
+    case "data_backed_up": return `backed up${who}`;
+    case "data_restored": return `replaced by a backup${ofCommit}${who}`;
+    case "data_downloaded": return `downloaded from a backup${ofCommit}${who}`;
+    case "data_deleted": return `deleted${who}`;
+    case "data_resized": return `made larger${who}`;
+    case "data_given_up": return `not stored to the end, as the app was ended${where}${who}`;
     case "app_start": return `given to the app of ${shortId(entry.commitId ?? "")}${where} (${entry.hitCount}×)`;
     case "app_use": return `used by the app of ${shortId(entry.commitId ?? "")}${where} → ${entry.host}:${entry.port} (${entry.hitCount}×)`;
     case "use_unknown": return "available to a lost run, use unknown";

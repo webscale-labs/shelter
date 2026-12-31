@@ -84,8 +84,10 @@ async fn arm_runner(h: &History, enabled: bool) {
 
 /// Gives each badge something to say.
 async fn full(h: &History) {
-    h.job(1, "trunk", "passed", X86, &[package("default", "a")]).await;
-    h.built(1, "default", closure("app-1.0", &["openssl-3.0.1"], 3)).await;
+    h.job(1, "trunk", "passed", X86, &[package("default", "a")])
+        .await;
+    h.built(1, "default", closure("app-1.0", &["openssl-3.0.1"], 3))
+        .await;
     h.advisories(&[("CVE-2026-1", "openssl", "3.0.9")]);
     rebuilt(h, "default", "a", "reproducible").await;
 }
@@ -119,7 +121,10 @@ async fn only_readers_learn_anything() {
             (Some(&f.alice), true),
         ] {
             for (badge, known) in ALL.iter().zip(known) {
-                let place = format!("{visibility:?} {badge} {:?}", reader.map(|user| &user.username));
+                let place = format!(
+                    "{visibility:?} {badge} {:?}",
+                    reader.map(|user| &user.username)
+                );
                 let missing = seen(get(&h, reader, "alice/absent", badge).await);
                 assert_eq!(missing.0, StatusCode::OK, "{place}");
                 let empty = seen(get(&h, reader, "alice/empty", badge).await);
@@ -138,7 +143,12 @@ async fn only_readers_learn_anything() {
     let restricted = "INSERT INTO ci_restricted_inputs (project_id, commit_id, input)
                       VALUES (?, ?, 'source_fetch')";
     let commit = h.commits[1].as_str();
-    execute(&state.db, restricted, [project.as_str().into(), commit.into()]).await;
+    execute(
+        &state.db,
+        restricted,
+        [project.as_str().into(), commit.into()],
+    )
+    .await;
     for reader in [None, Some(&f.bob)] {
         assert_eq!(says_to(&h, reader, "checks.svg").await, known[0]);
         assert_eq!(says_to(&h, reader, "closure.svg").await, "closure: unknown");
@@ -167,7 +177,10 @@ async fn a_kept_value_goes_to_nobody_else() {
         assert_eq!(says(&h, "closure.svg").await, "closure: 6.0 MiB");
         assert_eq!(says_to(&h, None, "closure.svg").await, "closure: unknown");
     }
-    assert_eq!(says(&h, "closure.svg?package=other").await, "other closure: unknown");
+    assert_eq!(
+        says(&h, "closure.svg?package=other").await,
+        "other closure: unknown"
+    );
 }
 
 #[tokio::test]
@@ -234,12 +247,24 @@ async fn closures_name_their_package() {
     h.built(0, "a&b", closure("lib-1.0", &["dep-1.0"], 1)).await;
     h.job(1, "trunk", "passed", X86, &outputs).await;
     assert_eq!(says(&h, "closure.svg").await, "closure: 1.0 MiB");
-    assert_eq!(says(&h, "closure.svg?package=default").await, "default closure: 1.0 MiB");
-    assert_eq!(says(&h, "closure.svg?package=a%26b").await, "a&amp;b closure: 2.0 MiB");
-    assert_eq!(says(&h, "closure.svg?package=none").await, "none closure: unknown");
+    assert_eq!(
+        says(&h, "closure.svg?package=default").await,
+        "default closure: 1.0 MiB"
+    );
+    assert_eq!(
+        says(&h, "closure.svg?package=a%26b").await,
+        "a&amp;b closure: 2.0 MiB"
+    );
+    assert_eq!(
+        says(&h, "closure.svg?package=none").await,
+        "none closure: unknown"
+    );
 
     let script = says(&h, "closure.svg?package=%3C%2Ftitle%3E%3Cscript%3E%22%27").await;
-    assert_eq!(script, "&lt;/title&gt;&lt;script&gt;&quot;&#39; closure: unknown");
+    assert_eq!(
+        script,
+        "&lt;/title&gt;&lt;script&gt;&quot;&#39; closure: unknown"
+    );
     let named = async |package: &str, path: &str| {
         let badge = format!("closure.svg?package={package}");
         get(&h, Some(&h.f.alice), path, &badge).await.status
@@ -247,7 +272,11 @@ async fn closures_name_their_package() {
     for path in [PATH, "alice/absent"] {
         assert_eq!(named(&"a".repeat(64), path).await, StatusCode::OK);
         for package in [&"a".repeat(65), "", "a%20b", "a%00", "%C3%A9"] {
-            assert_eq!(named(package, path).await, StatusCode::BAD_REQUEST, "{package}");
+            assert_eq!(
+                named(package, path).await,
+                StatusCode::BAD_REQUEST,
+                "{package}"
+            );
         }
     }
 }
@@ -259,11 +288,7 @@ async fn rebuilds_are_of_what_trunk_has() {
     let outputs = [package("a", "a"), package("b", "b"), on_arm("c")];
     h.job(1, "trunk", "passed", X86, &outputs).await;
     assert_eq!(says(&h, "reproducible.svg").await, "reproducible: unknown");
-    for (name, status) in [
-        ("a", "differs"),
-        ("a", "reproducible"),
-        ("gone", "differs"),
-    ] {
+    for (name, status) in [("a", "differs"), ("a", "reproducible"), ("gone", "differs")] {
         rebuilt(&h, name, name, status).await;
     }
     assert_eq!(
@@ -302,7 +327,8 @@ async fn no_cves_are_claimed_only_after_a_full_scan() {
     // The package for ARM failed to build there, or its runner is new.
     arm_runner(&h, true).await;
     assert_eq!(says().await, "CVEs: 1 not scanned");
-    h.built(1, "b", closure("lib-1.0", &["openssl-3.0.1"], 1)).await;
+    h.built(1, "b", closure("lib-1.0", &["openssl-3.0.1"], 1))
+        .await;
     assert_eq!(says().await, "CVEs: 1 known");
 }
 
@@ -310,7 +336,8 @@ async fn no_cves_are_claimed_only_after_a_full_scan() {
 async fn a_package_that_does_not_evaluate_is_not_scanned() {
     let h = history().await;
     let broken = json!({ "kind": "packages", "system": X86, "name": "b", "error": "recursion" });
-    h.job(1, "trunk", "failed", X86, &[package("a", "a"), broken]).await;
+    h.job(1, "trunk", "failed", X86, &[package("a", "a"), broken])
+        .await;
     h.built(1, "a", closure("app-1.0", &[], 1)).await;
     h.advisories(&[("CVE-2026-1", "openssl", "3.0.9")]);
     assert_eq!(says(&h, "cves.svg").await, "CVEs: 1 not scanned");
@@ -323,7 +350,8 @@ async fn a_package_that_does_not_evaluate_is_not_scanned() {
 #[tokio::test]
 async fn an_older_commit_does_not_stand_for_the_tip() {
     let h = history().await;
-    h.job(0, "trunk", "passed", X86, &[package("default", "a")]).await;
+    h.job(0, "trunk", "passed", X86, &[package("default", "a")])
+        .await;
     h.built(0, "default", closure("app-1.0", &[], 1)).await;
     h.advisories(&[("CVE-2026-1", "openssl", "3.0.9")]);
     rebuilt(&h, "default", "a", "reproducible").await;
@@ -335,7 +363,8 @@ async fn an_older_commit_does_not_stand_for_the_tip() {
         assert_eq!(says(&h, badge).await, format!("{label}: not evaluated"));
     }
     // The tip has the same package, which nothing had to build again.
-    h.job(1, "trunk", "passed", X86, &[package("default", "a")]).await;
+    h.job(1, "trunk", "passed", X86, &[package("default", "a")])
+        .await;
     assert_eq!(says(&h, "closure.svg").await, "closure: 1.0 MiB");
     assert_eq!(says(&h, "reproducible.svg").await, "reproducible: 1 of 1");
     assert_eq!(says(&h, "cves.svg").await, "CVEs: none known");
@@ -349,7 +378,10 @@ async fn badges_are_images_that_can_do_nothing() {
     let first = get(&h, alice, PATH, "checks.svg").await;
     let header = |reply: &Reply, name: &str| reply.headers[name].to_str().unwrap().to_owned();
     assert_eq!(header(&first, "content-type"), "image/svg+xml");
-    assert_eq!(header(&first, "content-security-policy"), "default-src 'none'; sandbox");
+    assert_eq!(
+        header(&first, "content-security-policy"),
+        "default-src 'none'; sandbox"
+    );
     assert_eq!(header(&first, "x-content-type-options"), "nosniff");
     assert_eq!(header(&first, "cache-control"), "private, max-age=60");
 
@@ -357,11 +389,17 @@ async fn badges_are_images_that_can_do_nothing() {
     let uri = format!("/api/v1/projects/{PATH}/badges/checks.svg");
     let bearer = h.f.alice.bearer();
     let again = async || {
-        let headers = [("authorization", bearer.as_str()), ("if-none-match", etag.as_str())];
+        let headers = [
+            ("authorization", bearer.as_str()),
+            ("if-none-match", etag.as_str()),
+        ];
         send(&h.f.app, "GET", &uri, &headers, Vec::new()).await
     };
     let same = again().await;
-    assert_eq!((same.status, same.body.len()), (StatusCode::NOT_MODIFIED, 0));
+    assert_eq!(
+        (same.status, same.body.len()),
+        (StatusCode::NOT_MODIFIED, 0)
+    );
     assert_eq!(header(&same, "etag"), etag);
     assert_eq!(header(&same, "cache-control"), "private, max-age=60");
     h.job(1, "trunk", "failed", X86, &[]).await;

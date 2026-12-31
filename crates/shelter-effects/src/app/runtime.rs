@@ -15,12 +15,12 @@ use playpen::{
 use shelter_proto::host_pattern::split_pattern;
 use tempfile::TempDir;
 use tokio::net::UnixStream;
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, Notify, RwLock, mpsc, watch};
 use tokio::time::Instant;
 
 use super::{
-    App, AppEnd, AppOutput, AppVm, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW, Provided, Reachable,
-    Refused, STOP_LIMIT, TokenUse, WEB_PORTS, addresses_of_host, file_variable,
+    App, AppEnd, AppOutput, AppVm, DataUsage, MEMORY_MIB, MEMORY_OVERHEAD_MIB, PREVIEW, Provided,
+    Reachable, Refused, STOP_LIMIT, TRIAL, TokenUse, WEB_PORTS, addresses_of_host, file_variable,
 };
 use crate::Cgroups;
 use crate::executor::{empty_files, pattern};
@@ -35,6 +35,61 @@ const HOME: &str = "/home/agent";
 const SECRETS: &str = "/run/secrets";
 /// Runs as root, with [`SECRETS`]: only the user of the program can read them.
 const OWN: &str = r#"chown -R agent: "$1" && chmod 0500 "$1""#;
+/// The disk with the data of the app, after those of the image and the scratch files.
+const DISK: &str = "/dev/vdc";
+/// Where it is mounted, for root only: it has a `lost+found`, which PostgreSQL refuses.
+const DISK_DIR: &str = "/run/shelter-disk";
+/// The folder on it that belongs to the program.
+const DATA: &str = "/data";
+/// Runs as root, with [`DISK`] and [`DISK_DIR`]. The disk is one of zeros, so none have to be written.
+const FORMAT: &str = r#"set -e
+mkfs.ext4 -q -F -m 0 -e remount-ro -E nodiscard,assume_storage_prezeroed=1 "$1"
+mkdir -m 0700 "$2"
+mount "$1" "$2"
+chmod 0700 "$2"
+mkdir -m 0700 "$2/data"
+chown agent: "$2/data"
+umount "$2""#;
+/// Runs as root, with [`DISK`], [`DISK_DIR`] and [`DATA`]. Repairs only what loses nothing. The disk may have
+/// grown. One of a newer Shelter is not damaged.
+const ATTACH: &str = r#"set -e
+code=0
+said=$(e2fsck -p "$1" 2>&1) || code=$?
+echo "$said" >&2
+case "$said" in *"unsupported feature"*) exit 1 ;; esac
+[ "$code" -lt 4 ] || exit 77
+mkdir -m 0700 "$2"
+mount -o nosuid,nodev,noatime "$1" "$2" || exit 77
+[ -d "$2/data" ] || exit 77
+resize2fs "$1" >&2
+mkdir -p "$3"
+mount --bind "$2/data" "$3""#;
+/// The code of a disk that can't be used.
+const DAMAGED: i32 = 77;
+/// Runs as root, with [`DISK_DIR`] and [`DATA`]. Ends all that still has files there. The first process of the
+/// machine stays. What the program wrote is on the disk only once both are unmounted: a process with much memory
+/// takes a while to end, and has its files until then. Meanwhile, the output says that the machine lives.
+const DETACH: &str = r#"kill -9 -1
+while echo; do sleep 5 >/dev/null 2>&1; done &
+for dir in "$2" "$1"; do
+    while mountpoint -q "$dir"; do
+        umount "$dir" 2>/dev/null || sleep 0.05
+    done
+done
+kill $!"#;
+/// Runs as root, with [`DISK_DIR`], before a copy. SQLite confirms a commit while only memory has that its journal is
+/// gone: a copy without that would take the commit back. The space of deleted files goes back, too.
+const SETTLE: &str = r#"sync -f "$1"; fstrim "$1"; sync -f "$1""#;
+/// How long a machine that unmounts its data may say nothing.
+const SILENT: Duration = Duration::from_secs(60);
+const SETTLE_LIMIT: Duration = Duration::from_secs(20);
+/// How long the program may stand still while its data is copied.
+const COPY_LIMIT: Duration = Duration::from_secs(30);
+/// How often a start looks whether the disk is free.
+const DISK_POLL: Duration = Duration::from_millis(200);
+const DATA_DAMAGED: &str = "The data of the app is damaged. Restore a backup.";
+const DATA_LOST: &str = "This server could not store what the app wrote last, so the newest data may be lost. The app can start \
+                         again without it, or restore a backup.";
 /// How much of what a command of Shelter in the VM says is kept.
 const MAX_COMMAND_LOG: usize = 16 << 10;
 /// For the unpacked closure, and for what the app writes.
@@ -63,6 +118,8 @@ pub struct AppRuntime {
     spec: SandboxSpec,
     /// For the closures of running apps. Empty when the runtime opens.
     files: PathBuf,
+    /// [`SILENT`], but for tests.
+    silence: Duration,
 }
 
 impl AppRuntime {
@@ -88,7 +145,107 @@ impl AppRuntime {
             runtime: Runtime::new(runtime).context("start the runtime of apps")?,
             spec,
             files: empty_files(state_dir)?,
+            silence: SILENT,
         })
+    }
+
+    /// Lets a machine say nothing for so long while it unmounts its data, for tests.
+    #[must_use]
+    pub fn with_silence(mut self, silence: Duration) -> Self {
+        self.silence = silence;
+        self
+    }
+
+    /// Puts an empty file system on `disk`, a file of zeros, with a machine of its own.
+    pub async fn format(&self, disk: &Path) -> anyhow::Result<()> {
+        let mut spec = self.spec.clone();
+        spec.disks = vec![attached(disk)];
+        let created = self.runtime.create(spec, SandboxSetup::default()).await;
+        let sandbox = created.context("start the VM")?;
+        let format = [FORMAT, "sh", DISK, DISK_DIR];
+        let formatted = run(&sandbox, "format the disk", &format).await;
+        sandbox.kill().await;
+        formatted.map(drop)
+    }
+
+    /// Sends the files on `disk` to `out`, as the pieces of a `tar`. The program that wrote them had any names and
+    /// links that it wanted. They are read only in a machine of its own, which has no network.
+    pub async fn archive(&self, disk: &Path, out: mpsc::Sender<Vec<u8>>) -> anyhow::Result<()> {
+        let mut spec = self.spec.clone();
+        spec.disks = vec![attached(disk)];
+        let created = self.runtime.create(spec, SandboxSetup::default()).await;
+        let sandbox = created.context("start the VM")?;
+        let sent = async {
+            let attach = [ATTACH, "sh", DISK, DISK_DIR, DATA];
+            let code = run(&sandbox, "attach the data", &attach).await?;
+            ensure!(code == 0, "the data is damaged");
+            // A file may have holes that are larger than any disk.
+            let argv = [
+                "tar",
+                "-C",
+                DATA,
+                "--numeric-owner",
+                "--sparse",
+                "-cf",
+                "-",
+                ".",
+            ];
+            let mut tar = sandbox.exec(argv, ExecOptions::default()).await?;
+            let mut said = Vec::new();
+            while let Some(output) = tar.next().await? {
+                match output {
+                    Output::Stdout(piece) => out.send(piece).await.context("nobody reads on")?,
+                    Output::Stderr(piece) if said.len() < MAX_COMMAND_LOG => said.extend(piece),
+                    Output::Stderr(_) => {}
+                }
+            }
+            let status = tar.status().context("tar ended without a status")?;
+            ensure!(
+                status.success(),
+                "read the files: {}",
+                String::from_utf8_lossy(&said)
+            );
+            Ok(())
+        };
+        let sent = sent.await;
+        sandbox.kill().await;
+        sent
+    }
+
+    /// The machine of an app. One that had its disk before may be only just ending.
+    async fn create(
+        &self,
+        files: &Files,
+        provided: &Provided,
+        events: &mpsc::Sender<EgressEvent>,
+    ) -> anyhow::Result<Sandbox> {
+        let mut spec = self.spec.clone();
+        spec.disks = (provided.disk.iter().map(|disk| attached(&disk.path))).collect();
+        loop {
+            let mut setup = SandboxSetup::default().mount(Mount::ro(files.path(), CLOSURE));
+            setup.network = network(provided, events.clone())?;
+            setup.tunnels = tunnels(&provided.hosts);
+            match self.runtime.create(spec.clone(), setup).await {
+                Err(Error::DiskInUse(disk)) => {
+                    tracing::info!(disk, "waiting for the disk of an app");
+                    tokio::time::sleep(DISK_POLL).await;
+                }
+                // The host says so only once or twice. A later start works, without what was lost.
+                Err(Error::DiskNotStored(error)) => {
+                    tracing::error!("the disk of the server lost data of an app: {error}");
+                    return Err(Refused(DATA_LOST.to_owned()).into());
+                }
+                // An address comes from the name alone, so two names can have the same one, if hardly ever.
+                Err(Error::SameTunnelAddress(one, other)) => {
+                    let why = format!(
+                        "The app can't have both hosts {one} and {other}: their names happen to get the same address \
+                         in its virtual machine. Use another name for one of them."
+                    );
+                    return Err(Refused(why).into());
+                }
+                created => return created.context("start the VM"),
+            }
+        }
     }
 
     /// Starts the program of `app` in the store path `package`, with what is `provided` for it. `unpack` writes
@@ -116,23 +273,26 @@ impl AppRuntime {
         .context("unpack the closure")?;
         let unpacked = Instant::now();
 
-        let mut setup = SandboxSetup::default().mount(Mount::ro(files.path(), CLOSURE));
         let (events, decided) = mpsc::channel(MAX_EVENTS);
-        setup.network = network(provided, events)?;
-        setup.tunnels = tunnels(&provided.hosts);
-        let sandbox = match self.runtime.create(self.spec.clone(), setup).await {
-            // An address comes from the name alone, so two names can have the same one, if hardly ever.
-            Err(Error::SameTunnelAddress(one, other)) => {
-                let why = format!(
-                    "The app can't have both hosts {one} and {other}: their names happen to get the same address in \
-                     its virtual machine. Use another name for one of them."
-                );
-                return Err(Refused(why).into());
-            }
-            created => created.context("start the VM")?,
+        let sandbox = self.create(&files, provided, &events).await?;
+        drop(events);
+        let has_data = provided.disk.is_some();
+        let machine = Machine {
+            sandbox,
+            files,
+            has_data,
         };
-        let machine = Machine { sandbox, files };
         let booted = Instant::now();
+        if has_data {
+            let attach = [ATTACH, "sh", DISK, DISK_DIR, DATA];
+            let code = run(&machine.sandbox, "attach the data", &attach).await?;
+            if code == DAMAGED {
+                return Err(Refused(DATA_DAMAGED.to_owned()).into());
+            }
+            let took_ms = booted.elapsed().as_millis();
+            tracing::info!(package, took_ms, "attached the data of an app");
+        }
+        let attached = Instant::now();
 
         let import = [IMPORT, "sh", CLOSURE, package, HOME];
         machine.run("import the closure", &import).await?;
@@ -140,7 +300,7 @@ impl AppRuntime {
             package,
             unpack_ms = (unpacked - started).as_millis(),
             boot_ms = (booted - unpacked).as_millis(),
-            import_ms = booted.elapsed().as_millis(),
+            import_ms = attached.elapsed().as_millis(),
             "imported an app"
         );
 
@@ -161,6 +321,9 @@ impl AppRuntime {
         ];
         if provided.preview {
             env.push((PREVIEW.into(), "1".into()));
+        }
+        if provided.trial {
+            env.push((TRIAL.into(), "1".into()));
         }
         let tokens = provided.tokens.iter();
         env.extend(tokens.map(|token| (token.name.clone(), token.placeholder.clone())));
@@ -193,6 +356,9 @@ impl AppRuntime {
             last_uses: Mutex::default(),
             run: Mutex::new(run),
             stage: watch::Sender::new(stage),
+            is_trial: provided.trial,
+            silence: self.silence,
+            given_up: Notify::new(),
         })
     }
 }
@@ -282,17 +448,62 @@ impl Drop for Files {
 struct Machine {
     sandbox: Sandbox,
     files: Files,
+    /// It has [`DISK`].
+    has_data: bool,
+}
+
+/// Runs a script as root in `sandbox`, with its `$0` and arguments. Gives its code, which is 0 or [`DAMAGED`]. With
+/// any other, the error says that this was to `purpose`.
+async fn run(sandbox: &Sandbox, purpose: &str, script: &[&str]) -> anyhow::Result<i32> {
+    let argv = ["/bin/sh", "-c"].iter().chain(script).copied();
+    let run = sandbox.exec(argv, ExecOptions::default()).await?;
+    let run = run.collect(MAX_COMMAND_LOG).await?;
+    let error = String::from_utf8_lossy(&run.stderr);
+    if run.status.code == Some(DAMAGED) {
+        tracing::error!("{purpose}: {error}");
+        return Ok(DAMAGED);
+    }
+    ensure!(run.status.success(), "{purpose}: {error}");
+    Ok(0)
+}
+
+fn attached(disk: &Path) -> playpen::Disk {
+    playpen::Disk {
+        path: disk.to_owned(),
+    }
+}
+
+/// A file that goes with this, unless it is taken out.
+struct Unfinished<'a>(Option<&'a Path>);
+
+impl Drop for Unfinished<'_> {
+    fn drop(&mut self) {
+        if let Some(path) = self.0
+            && let Err(error) = std::fs::remove_file(path)
+        {
+            tracing::warn!(%error, "could not remove an unfinished copy of the data of an app");
+        }
+    }
 }
 
 impl Machine {
     /// Runs a script as root, with its `$0` and arguments. If it fails, the error says that this was to
     /// `purpose`.
     async fn run(&self, purpose: &str, script: &[&str]) -> anyhow::Result<()> {
-        let argv = ["/bin/sh", "-c"].iter().chain(script).copied();
-        let run = self.sandbox.exec(argv, ExecOptions::default()).await?;
-        let run = run.collect(MAX_COMMAND_LOG).await?;
-        let error = String::from_utf8_lossy(&run.stderr);
-        ensure!(run.status.success(), "{purpose}: {error}");
+        run(&self.sandbox, purpose, script).await.map(drop)
+    }
+
+    /// Unmounts the data, however long the disk of the server takes. Fails once the machine says nothing for `silence`.
+    async fn detach(&self, silence: Duration) -> anyhow::Result<()> {
+        let argv = ["/bin/sh", "-c", DETACH, "sh", DISK_DIR, DATA];
+        let run = self.sandbox.exec(argv, ExecOptions::default());
+        let dead = "the machine doesn't answer";
+        let mut run = tokio::time::timeout(silence, run).await.context(dead)??;
+        while let Some(_alive) =
+            (tokio::time::timeout(silence, run.next()).await).context(dead)??
+        {}
+        let status = run.status().context("it ended without a status")?;
+        ensure!(status.success(), "it ended with {status:?}");
         Ok(())
     }
 
@@ -485,6 +696,10 @@ pub struct RunningApp {
     last_uses: Mutex<Vec<TokenUse>>,
     run: Mutex<Run>,
     stage: watch::Sender<Stage>,
+    /// Nobody needs its data then.
+    is_trial: bool,
+    silence: Duration,
+    given_up: Notify,
 }
 
 impl RunningApp {
@@ -533,7 +748,7 @@ impl AppVm for RunningApp {
         }
     }
 
-    async fn stop(&self) {
+    async fn stop(&self) -> bool {
         self.advance(Stage::Stopping);
         // Whoever reads the output has the lock and sends the signal then.
         let signal = async {
@@ -551,18 +766,92 @@ impl AppVm for RunningApp {
         if let Some(machine) = &*machine {
             *self.last_uses.lock().await = machine.uses();
         }
-        if let Some(Machine { sandbox, mut files }) = machine.take() {
+        let mut is_stored = true;
+        if let Some(machine) = &*machine
+            && machine.has_data
+            && !self.is_trial
+        {
+            // Without this, the next start has to read the journal, as after a power cut.
+            let detached = tokio::select! {
+                detached = machine.detach(self.silence) => detached,
+                () = self.given_up.notified() => Err(anyhow::anyhow!("someone ended the machine")),
+            };
+            if let Err(error) = detached {
+                tracing::warn!("the data of an app was not unmounted: {error:#}");
+                is_stored = false;
+            }
+        }
+        if let Some(Machine {
+            sandbox, mut files, ..
+        }) = machine.take()
+        {
             sandbox.kill().await;
             if let Some(removed) = files.remove() {
                 let _ = removed.await;
             }
         }
+        is_stored
+    }
+
+    fn give_up(&self) {
+        self.given_up.notify_one();
     }
 
     async fn uses(&self) -> Vec<TokenUse> {
         match &*self.machine.read().await {
             Some(machine) => machine.uses(),
             None => self.last_uses.lock().await.clone(),
+        }
+    }
+
+    async fn copy_data(&self, to: &Path) -> anyhow::Result<()> {
+        let machine = self.machine.read().await;
+        let machine = machine.as_ref().context("the app is stopped")?;
+        ensure!(machine.has_data, "the app has no data");
+        let copied = async {
+            // Without it, the copy has less of the last seconds, as after a power cut.
+            let settle = machine.run("sync the data", &[SETTLE, "sh", DISK_DIR]);
+            match tokio::time::timeout(SETTLE_LIMIT, settle).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!("{error:#}"),
+                Err(_) => tracing::warn!("syncing the data of an app takes too long"),
+            }
+            let copy = machine.sandbox.copy_disk(0, to);
+            let copied = tokio::time::timeout(COPY_LIMIT, copy).await;
+            copied.context("copying the data took too long")??;
+            let mut unfinished = Unfinished(Some(to));
+            // Else the machine that starts with it would wait for that.
+            let file = tokio::fs::File::open(to).await?;
+            file.sync_all().await.context("store the copy")?;
+            unfinished.0 = None;
+            Ok(())
+        };
+        tokio::select! {
+            copied = copied => copied,
+            // The program can't end while it stands still.
+            () = self.reached(Stage::Stopping) => anyhow::bail!("the app is stopped"),
+        }
+    }
+
+    async fn data_usage(&self) -> anyhow::Result<DataUsage> {
+        let machine = self.machine.read().await;
+        let machine = machine.as_ref().context("the app is stopped")?;
+        ensure!(machine.has_data, "the app has no data");
+        let argv = ["df", "-B1", "--output=used,size", DISK_DIR];
+        let asked = async {
+            let run = machine.sandbox.exec(argv, ExecOptions::default()).await?;
+            let run = run.collect(MAX_COMMAND_LOG).await?;
+            let text = String::from_utf8_lossy(&run.stdout);
+            let mut numbers = text.split_whitespace().filter_map(|word| word.parse().ok());
+            let (used, size) = (numbers.next(), numbers.next());
+            let (Some(used), Some(size)) = (used, size) else {
+                anyhow::bail!("no answer: {text}");
+            };
+            Ok(DataUsage { used, size })
+        };
+        tokio::select! {
+            usage = asked => usage,
+            () = self.reached(Stage::Gone) => anyhow::bail!("the app is stopped"),
         }
     }
 }

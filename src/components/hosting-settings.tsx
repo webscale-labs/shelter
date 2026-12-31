@@ -5,6 +5,7 @@ import { refresh } from "@treatjs/client";
 import { setCustomDomain } from "$/site_domains";
 import { setPreviews } from "$/site_previews";
 import { type HostingSettings, openProduction, setProduction } from "$/sites";
+import { AppData } from "@/components/app-data";
 import { AppHosts } from "@/components/app-hosts";
 import { AppSecrets } from "@/components/app-secrets";
 import { useTask } from "@/components/requests";
@@ -25,7 +26,7 @@ const audiences = { readers: "Readers of the project", everyone: "Everyone" };
 
 /** What a switch turns off after a confirmation. */
 const goingOff = {
-  production: { text: "The site goes offline and its address is given up.", turnOff: (path: string) => setProduction(path, false) },
+  production: { text: "The site goes offline and its address is given up. What an app has stored stays.", turnOff: (path: string) => setProduction(path, false) },
   previews: { text: "The previews go offline and their addresses are given up.", turnOff: (path: string) => setPreviews(path, false) },
 };
 
@@ -109,6 +110,7 @@ export function HostingSettingsSection({ path, settings }: { path: string; setti
       </label>
       {settings.apps && <AppSecrets path={path} />}
       {settings.apps && <AppHosts path={path} />}
+      {settings.apps && <AppData path={path} />}
       <AlertDialog open={confirming} onOpenChange={setConfirming}>
         <AlertDialogContent>
           <AlertDialogHeader title="Turn off hosting?">

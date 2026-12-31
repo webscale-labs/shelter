@@ -82,6 +82,22 @@ pub enum AppEnvironment {
     Preview,
 }
 
+/// Why a backup of the data of an app was made ([`crate::server::app_backups`]).
+#[treat::schema(rename_all = "snake_case")]
+#[stored_enum]
+pub enum BackupKind {
+    /// Its time had come.
+    Time,
+    /// Another version was about to get the data.
+    Change,
+    /// A restore or a rollback was about to replace the data.
+    Replaced,
+    /// Someone was about to delete the data.
+    Deleted,
+    /// Someone asked for it.
+    Manual,
+}
+
 /// Discriminator for a [`crate::server::entities::work_item::Model`].
 #[treat::schema(rename_all = "snake_case")]
 #[stored_enum]

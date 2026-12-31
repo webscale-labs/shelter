@@ -1076,7 +1076,11 @@ async fn cookies_of_other_pages_hide_no_session() {
     let (leah, session) = run_github_oauth_flow(&state, "leah").await.unwrap();
     let session = session.join("; ");
     let look_alike = format!("\u{2000}{}=x", treat_auth::SESSION_COOKIE);
-    for other in ["name=Zo\u{eb}".as_bytes(), b"name=\xff", look_alike.as_bytes()] {
+    for other in [
+        "name=Zo\u{eb}".as_bytes(),
+        b"name=\xff",
+        look_alike.as_bytes(),
+    ] {
         for cookies in [[other, session.as_bytes()], [session.as_bytes(), other]] {
             let together = cookies.join(&b"; "[..]);
             for sent in [&[&together[..]][..], &cookies] {

@@ -218,7 +218,8 @@ impl FlakeLock {
         }
 
         let keys = result.iter().enumerate();
-        let places: HashMap<String, usize> = keys.map(|(at, node)| (node.key.clone(), at)).collect();
+        let places: HashMap<String, usize> =
+            keys.map(|(at, node)| (node.key.clone(), at)).collect();
         for input in result.iter_mut().flat_map(|node| &mut node.inputs) {
             input.target = input.node.as_ref().and_then(|key| places.get(key).copied());
         }
@@ -335,12 +336,17 @@ mod tests {
             inputs.collect()
         };
         let lock = |first: &str| {
-            format!(r#"{{"version":7,"root":"{key}","nodes":{{"{key}":{{"inputs":{{{first}}}}}}}}}"#)
+            format!(
+                r#"{{"version":7,"root":"{key}","nodes":{{"{key}":{{"inputs":{{{first}}}}}}}}}"#
+            )
         };
         let read = FlakeLock::parse(&lock(&inputs(0)[1..]), usize::MAX).unwrap();
         assert_eq!((read.problems.len(), read.more_problems), (16, 99_984));
         // Those of inputs that follow another keep their places among the others.
-        let mixed = format!(r#""a00000":["b"],"a00001":1,"a00002":["a00002"]{}"#, inputs(3));
+        let mixed = format!(
+            r#""a00000":["b"],"a00001":1,"a00002":["a00002"]{}"#,
+            inputs(3)
+        );
         let read = FlakeLock::parse(&lock(&mixed), usize::MAX).unwrap();
         assert_eq!((read.problems.len(), read.more_problems), (16, 99_984));
         for (problem, what) in read.problems.iter().zip([
